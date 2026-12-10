@@ -206,7 +206,7 @@ class Elm327ObdiiConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
             if not ble_device:
                 errors["base"] = "device_not_found"
             else:
-                self._title = human_readable_name(None, ble_device.name, self._address)
+                self._title = human_readable_name(None, ble_device.name or self._address, self._address)
                 result = await self._test_connection(ble_device)
                 self._uuid_write = result.uuid_write
                 self._uuid_read = result.uuid_read
