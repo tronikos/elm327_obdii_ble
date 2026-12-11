@@ -45,7 +45,7 @@
         "data_description": {
           "make": "Select your vehicle's manufacturer."
         },
-        "description": "Vehicle makes were fetched from the OBDb community database (obdb.community). Pick your vehicle's make to see available models.",
+        "description": "Vehicle makes were fetched from the OBDb community database (github.com/OBDb). Pick your vehicle's make to see available models.",
         "title": "Import from OBDb — Select Make"
       },
       "obdb_model": {
@@ -95,7 +95,7 @@
         "data_description": {
           "profile": "Choose 'None' for standard OBD-II PIDs only, or import a vehicle-specific profile from OBDb or WiCAN."
         },
-        "description": "Choose a profile source: 'None / Standard OBD-II Only' for standard Mode 01 PIDs, 'Import from OBDb community' for the obdb.community database (160+ vehicles), or 'Import from WiCAN repository' for the meatpiHQ/wican-fw profiles. You can add custom PIDs later via Options.",
+        "description": "Choose a profile source: 'None / Standard OBD-II Only' for standard Mode 01 PIDs, 'Import from OBDb community' for the OBDb database (github.com/OBDb, 800+ vehicles), or 'Import from WiCAN repository' for the meatpiHQ/wican-fw profiles. You can add custom PIDs later via Options.",
         "title": "Select Vehicle Profile"
       },
       "wican": {

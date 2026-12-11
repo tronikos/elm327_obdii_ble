@@ -13,7 +13,7 @@ vehicles.
 The integration is built on top of the standalone
 [`elm327-obdii`](https://pypi.org/project/elm327-obdii/) Python library and
 fetches vehicle profile data from the
-[OBDb](https://obdb.community) community database and the
+[OBDb](https://github.com/OBDb) community database and the
 [WiCAN](https://github.com/meatpiHQ/wican-fw) profile repository at runtime.
 
 ---
@@ -79,9 +79,9 @@ The integration supports three profile sources:
    default.
 
 2. **Import from OBDb community** — fetches from
-   [obdb.community](https://obdb.community), a community-maintained database
-   of 160+ vehicle models with 11,000+ signal definitions. Covers EVs (VW
-   e-Golf, Hyundai Ioniq 5, Kia EV6, Tesla Model 3, ...) and ICE vehicles.
+   [OBDb](https://github.com/OBDb), a community-maintained database
+   of 800+ vehicle models. Covers EVs (VW e-Golf, Hyundai Ioniq 5,
+   Kia EV6, ...) and ICE vehicles.
 
 3. **Import from WiCAN repository** — fetches from the
    [meatpiHQ/wican-fw](https://github.com/meatpiHQ/wican-fw) repository, which
@@ -392,8 +392,8 @@ This integration is released under the Apache License 2.0.
 
 Vehicle profile data is fetched at runtime from:
 
-- [OBDb](https://obdb.community) — licensed under
-  [CC-BY-SA 4.0](https://creativecommons.org/licenses/by-sa/4.0/)
+- [OBDb](https://github.com/OBDb) — by OBDb contributors, licensed under
+  [CC BY-SA 4.0](https://creativecommons.org/licenses/by-sa/4.0/)
 - [WiCAN](https://github.com/meatpiHQ/wican-fw) — licensed under
   [GPL-3.0](https://www.gnu.org/licenses/gpl-3.0.html)
 

@@ -18,8 +18,9 @@ from elm327_obdii import (
     as_float,
     async_get_characteristics,
     empty_form_defaults,
-    fetch_obdb_matrix,
+    extract_obdb_model_years,
     fetch_obdb_repo_default_json,
+    fetch_obdb_vehicles,
     fetch_wican_profiles,
     import_obdb_profile,
     import_wican_profile,
@@ -122,7 +123,7 @@ class Elm327ObdiiConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
         self._selected_standard_pids: list[str] = []
         self._scanned_supported: list[str] | None = None
         self._wican_profiles: dict[str, dict[str, Any]] = {}
-        self._obdb_vehicles: dict[tuple[str, str], list[dict[str, Any]]] = {}
+        self._obdb_vehicles: dict[tuple[str, str], str] = {}
         self._obdb_repo_default: dict[str, Any] | None = None
         self._obdb_selected_make: str = ""
         self._obdb_selected_model: str = ""
@@ -395,15 +396,16 @@ class Elm327ObdiiConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
     async def async_step_obdb_make(
         self, user_input: dict[str, Any] | None = None
     ) -> config_entries.ConfigFlowResult:
-        """Fetch OBDb matrix and let the user pick a vehicle make."""
+        """Fetch OBDb vehicle catalog from GitHub and let the user pick a make."""
         if user_input is not None:
             if user_input["make"] == _ACTION_BACK:
                 return await self.async_step_vehicle()
             self._obdb_selected_make = user_input["make"]
             return await self.async_step_obdb_model()
 
-        session = async_get_clientsession(self.hass)
-        self._obdb_vehicles = await fetch_obdb_matrix(session)
+        if not self._obdb_vehicles:
+            session = async_get_clientsession(self.hass)
+            self._obdb_vehicles = await fetch_obdb_vehicles(session)
 
         if not self._obdb_vehicles:
             self._obdb_fetch_failed = True
@@ -468,42 +470,46 @@ class Elm327ObdiiConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
     async def async_step_obdb_year(
         self, user_input: dict[str, Any] | None = None
     ) -> config_entries.ConfigFlowResult:
-        """Let the user pick a model year (optional — 'all' skips filtering)."""
+        """Fetch vehicle signalset and let the user pick a model year."""
         make = self._obdb_selected_make
         model = self._obdb_selected_model
-        key = (make, model)
-        signals = self._obdb_vehicles.get(key, [])
+        repo = self._obdb_vehicles.get((make, model))
 
         if user_input is not None:
             year_str = user_input.get("year", "all")
             if year_str == _ACTION_BACK:
+                self._obdb_repo_default = None
                 return await self.async_step_obdb_model()
             selected_year = int(year_str) if year_str != "all" else None
 
-            session = async_get_clientsession(self.hass)
-            repo_default = await fetch_obdb_repo_default_json(session, make, model)
+            if self._obdb_repo_default is None:
+                session = async_get_clientsession(self.hass)
+                self._obdb_repo_default = await fetch_obdb_repo_default_json(
+                    session, make, model, repo=repo
+                )
 
             self._profile_config = import_obdb_profile(
-                signals,
-                repo_default=repo_default,
+                repo_default=self._obdb_repo_default,
                 selected_year=selected_year,
+                make=make,
+                model=model,
             )
             return await self.async_step_standard_pids()
 
-        years: set[int] = set()
-        for sig in signals:
-            my = sig.get("modelYears")
-            if isinstance(my, list) and my:
-                if len(my) == 1:
-                    years.add(my[0])
-                else:
-                    for y in range(my[0], my[-1] + 1):
-                        years.add(y)
+        session = async_get_clientsession(self.hass)
+        self._obdb_repo_default = await fetch_obdb_repo_default_json(
+            session, make, model, repo=repo
+        )
+        if self._obdb_repo_default is None:
+            self._obdb_fetch_failed = True
+            return await self.async_step_vehicle()
+
+        years = extract_obdb_model_years(self._obdb_repo_default)
 
         options: list[SelectOptionDict] = [
             SelectOptionDict(value=_ACTION_BACK, label="< Back to model"),
             SelectOptionDict(value="all", label="All years"),
-            *(SelectOptionDict(value=str(y), label=str(y)) for y in sorted(years)),
+            *(SelectOptionDict(value=str(y), label=str(y)) for y in years),
         ]
 
         return self.async_show_form(

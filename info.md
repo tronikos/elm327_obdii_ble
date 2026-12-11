@@ -6,7 +6,7 @@ adapters in Home Assistant.
 - Standard SAE J1979 Mode 01 PIDs (engine speed, vehicle speed, coolant
   temperature, fuel level, ...)
 - Vehicle-specific custom PIDs imported from the
-  [OBDb](https://obdb.community) community database (160+ vehicle models) or
+  [OBDb](https://github.com/OBDb) community database (800+ vehicle models) or
   the [WiCAN](https://github.com/meatpiHQ/wican-fw) profile repository
   (77 vehicle profiles)
 - Voltage-gated polling state machine to protect the vehicle's 12V auxiliary
