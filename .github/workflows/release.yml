@@ -1,6 +1,6 @@
----
 name: "Release"
 
+# yamllint disable-line rule:truthy
 on:
   release:
     types:
@@ -25,11 +25,11 @@ jobs:
           yq e -P -o=json \
             -i ".version = \"${version}\"" \
             "${{ github.workspace }}/custom_components/elm327_obdii_ble/manifest.json"
-      - name: "📦 Created zipped release package"
+      - name: "📦 Create zipped release package"
         shell: bash
         run: |
           cd "${{ github.workspace }}/custom_components/elm327_obdii_ble"
-          zip elm327_obdii_ble.zip -r ./
+          zip elm327_obdii_ble.zip -r ./ -x '*.pyc' '*__pycache__/*'
       - name: "⬆️ Upload zip to release"
         uses: softprops/action-gh-release@v3
         with:

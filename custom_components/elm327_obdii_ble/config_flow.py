@@ -1,11 +1,12 @@
 """Config flow for the ELM327 OBD-II BLE integration."""
 
-from __future__ import annotations
-
+import copy
 import logging
-from typing import TYPE_CHECKING, Any, override
+import re
+from typing import Any, override
 import uuid
 
+from bleak.backends.characteristic import BleakGATTCharacteristic
 from bleak.backends.device import BLEDevice
 from bluetooth_data_tools import human_readable_name
 from elm327_obdii import (
@@ -22,6 +23,8 @@ from elm327_obdii import (
     fetch_obdb_repo_default_json,
     fetch_obdb_vehicles,
     fetch_wican_profiles,
+    form_input_to_fmt_from_hybrid,
+    get_standard_command,
     import_obdb_profile,
     import_wican_profile,
     is_hex,
@@ -31,24 +34,28 @@ from elm327_obdii import (
     user_input_to_form_defaults,
     validate_fmt,
 )
-from elm327_obdii.forms import fmt_to_string, form_input_to_fmt_from_hybrid
-import voluptuous as vol
+import probatio
 
-from homeassistant import config_entries
 from homeassistant.components.bluetooth import (
     BluetoothServiceInfoBleak,
     async_ble_device_from_address,
     async_discovered_service_info,
 )
 from homeassistant.components.sensor import SensorDeviceClass, SensorStateClass
+from homeassistant.config_entries import (
+    SOURCE_RECONFIGURE,
+    ConfigFlow,
+    ConfigFlowResult,
+    OptionsFlowWithReload,
+)
 from homeassistant.const import CONF_ADDRESS
 from homeassistant.core import callback
-from homeassistant.data_entry_flow import section
+from homeassistant.data_entry_flow import SectionConfig, section
+from homeassistant.exceptions import HomeAssistantError
 from homeassistant.helpers import selector
 from homeassistant.helpers.aiohttp_client import async_get_clientsession
 from homeassistant.helpers.device_registry import format_mac
 from homeassistant.helpers.selector import SelectOptionDict
-from homeassistant.helpers.update_coordinator import UpdateFailed
 
 from .const import (
     CONF_ATRV_SUPPORTED,
@@ -66,12 +73,11 @@ from .const import (
     DEFAULT_VOLTAGE_ON,
     DOMAIN,
 )
-
-if TYPE_CHECKING:
-    from . import Elm327ObdiiConfigEntry
+from .coordinator import Elm327ObdiiConfigEntry
 
 _LOGGER = logging.getLogger(__name__)
 
+_KEEP_PROFILE = "__keep__"
 _NO_PROFILE = "none"
 _IMPORT_WICAN = "__import_wican__"
 _IMPORT_OBDB = "__import_obdb__"
@@ -82,6 +88,17 @@ _ACTION_APPLY = "__apply__"
 SECTION_STRUCTURED = "structured"
 SECTION_ADDRESSING = "addressing"
 SECTION_DISPLAY = "display"
+
+_FORBIDDEN_INIT_CMDS = frozenset({"ATH0", "ATS0"})
+_INT_KEY_RE = re.compile(r"^-?(?:0|[1-9][0-9]*)$")
+
+
+def _format_device_name(name: str | None, address: str) -> str:
+    """Format a BLE device name safely without crashing on None or empty names."""
+    clean_name = (name or "").strip()
+    if clean_name and clean_name.upper() != address.upper():
+        return human_readable_name(None, clean_name, address)
+    return human_readable_name(None, "ELM327", address)
 
 
 def _device_class_options() -> list[SelectOptionDict]:
@@ -106,8 +123,346 @@ def _state_class_options() -> list[SelectOptionDict]:
     ]
 
 
-class Elm327ObdiiConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
-    """Handle the initial setup config flow."""
+def _build_standard_pids_schema(
+    candidate_names: list[str], preselect: list[str]
+) -> probatio.Schema:
+    """Build the shared standard Mode 01 PID multiselect schema."""
+    options = [
+        SelectOptionDict(value=opt["value"], label=opt["label"])
+        for opt in standard_pid_options(candidate_names)
+    ]
+    return probatio.Schema(
+        {
+            probatio.Required(
+                "standard_pids", default=preselect
+            ): selector.SelectSelector(
+                selector.SelectSelectorConfig(
+                    options=options,
+                    mode=selector.SelectSelectorMode.DROPDOWN,
+                    multiple=True,
+                )
+            )
+        }
+    )
+
+
+def _select_characteristic_defaults(
+    characteristics: list[BleakGATTCharacteristic],
+    current_read: str,
+    current_write: str,
+) -> tuple[str, str]:
+    """Choose valid default RX/TX UUIDs that exist in ``characteristics``."""
+    uuids = [char.uuid for char in characteristics]
+    lower_map = {u.lower(): u for u in uuids}
+
+    read_default = lower_map.get(current_read.lower())
+    if read_default is None:
+        read_default = next(
+            (
+                char.uuid
+                for char in characteristics
+                if "notify" in char.properties or "indicate" in char.properties
+            ),
+            uuids[0],
+        )
+
+    write_default = lower_map.get(current_write.lower())
+    if write_default is None:
+        write_default = next(
+            (
+                char.uuid
+                for char in characteristics
+                if "write" in char.properties
+                or "write-without-response" in char.properties
+            ),
+            uuids[0],
+        )
+
+    return read_default, write_default
+
+
+def _flatten_pid_input(user_input: dict[str, Any]) -> dict[str, Any]:
+    """Flatten sectioned custom PID form input into a single dict."""
+    flat: dict[str, Any] = {}
+    for key, val in user_input.items():
+        if isinstance(val, dict):
+            flat.update(val)
+        else:
+            flat[key] = val
+    return flat
+
+
+def _is_valid_map_text(map_text: str) -> bool:
+    """Return True if every non-blank line in ``map_text`` has ``int=label`` syntax."""
+    for raw_line in map_text.splitlines():
+        line = raw_line.strip()
+        if not line:
+            continue
+        if "=" not in line:
+            return False
+        key, _, value = line.partition("=")
+        if not _INT_KEY_RE.fullmatch(key.strip()) or not value.strip():
+            return False
+    return True
+
+
+def _has_forbidden_init_extra(init_extra: str) -> bool:
+    """Return True if ``init_extra`` contains unsafe control chars or ATH0/ATS0."""
+    if "\r" in init_extra or "\n" in init_extra:
+        return True
+    for raw_cmd in init_extra.split(";"):
+        norm = "".join(raw_cmd.split()).upper()
+        if norm in _FORBIDDEN_INIT_CMDS:
+            return True
+    return False
+
+
+def _validate_custom_pid_input(
+    flat_input: dict[str, Any],
+    existing: CustomPid | None,
+) -> tuple[dict[str, str], CustomPid | None]:
+    """Validate flattened custom PID form input and construct a :class:`CustomPid`."""
+    errors: dict[str, str] = {}
+
+    pid_name = (flat_input.get("pid_name") or "").strip()
+    if not pid_name:
+        errors["pid_name"] = "invalid_name"
+
+    mode = (flat_input.get("mode") or "").strip().upper()
+    query = (flat_input.get("query") or "").strip().upper()
+    if not is_hex(mode) or len(mode) != 2:
+        errors["mode"] = "invalid_hex"
+    if not is_hex(query):
+        errors["query"] = "invalid_hex"
+
+    can_header = (flat_input.get("can_header") or "").strip().upper()
+    can_filter = (flat_input.get("can_filter") or "").strip().upper()
+    init_extra = (flat_input.get("init_extra") or "").strip()
+    if (can_header and (not is_hex(can_header) or not 3 <= len(can_header) <= 8)) or (
+        can_filter and (not is_hex(can_filter) or not 3 <= len(can_filter) <= 8)
+    ):
+        errors[SECTION_ADDRESSING] = "invalid_hex"
+    elif init_extra and _has_forbidden_init_extra(init_extra):
+        errors[SECTION_ADDRESSING] = "invalid_init_extra"
+
+    map_text = (flat_input.get("map_text") or "").strip()
+    if map_text and not _is_valid_map_text(map_text):
+        errors[SECTION_STRUCTURED] = "invalid_map"
+
+    fmt = form_input_to_fmt_from_hybrid(
+        flat_input, existing_fmt=existing.fmt if existing is not None else None
+    )
+    if fmt is None:
+        errors["formula"] = "invalid_formula"
+    else:
+        try:
+            validate_fmt(fmt)
+        except FmtValidationError as err:
+            errors["formula"] = "invalid_formula"
+            _LOGGER.debug("fmt validation failed: %s", err)
+
+    if errors or fmt is None:
+        return errors, None
+
+    pid_id = existing.id if existing is not None else uuid.uuid4().hex
+    pid = CustomPid(
+        id=pid_id,
+        name=pid_name,
+        mode=mode,
+        query=query,
+        fmt=fmt,
+        can_header=can_header or None,
+        can_filter=can_filter or None,
+        init_extra=init_extra or None,
+        unit=(flat_input.get("unit") or "").strip() or None,
+        device_class=flat_input.get("device_class") or None,
+        state_class=flat_input.get("state_class") or None,
+        min_value=as_float(flat_input.get("min_value")),
+        max_value=as_float(flat_input.get("max_value")),
+        expected_bytes=int(flat_input.get("expected_bytes") or 0),
+        model_years=existing.model_years if existing is not None else None,
+        source=existing.source if existing is not None else "manual",
+    )
+    return errors, pid
+
+
+def _build_custom_pid_schema(
+    defaults: dict[str, Any],
+    *,
+    expand_structured: bool = False,
+    expand_addressing: bool = False,
+) -> probatio.Schema:
+    """Build the sectioned schema for adding or editing a custom PID."""
+    return probatio.Schema(
+        {
+            probatio.Required(
+                "pid_name", default=defaults["pid_name"]
+            ): selector.TextSelector(),
+            probatio.Required(
+                "mode", default=defaults["mode"]
+            ): selector.TextSelector(),
+            probatio.Required(
+                "query", default=defaults["query"]
+            ): selector.TextSelector(),
+            probatio.Optional(
+                "formula", default=defaults["formula"]
+            ): selector.TextSelector(selector.TextSelectorConfig(multiline=True)),
+            probatio.Optional(SECTION_STRUCTURED): section(
+                probatio.Schema(
+                    {
+                        probatio.Optional(
+                            "bix", default=defaults["bix"]
+                        ): selector.NumberSelector(
+                            selector.NumberSelectorConfig(
+                                min=0,
+                                max=512,
+                                step=1,
+                                mode=selector.NumberSelectorMode.BOX,
+                            )
+                        ),
+                        probatio.Optional(
+                            "len", default=defaults["len"]
+                        ): selector.NumberSelector(
+                            selector.NumberSelectorConfig(
+                                min=1,
+                                max=64,
+                                step=1,
+                                mode=selector.NumberSelectorMode.BOX,
+                            )
+                        ),
+                        probatio.Optional("sign", default=defaults["sign"]): bool,
+                        probatio.Optional("blsb", default=defaults["blsb"]): bool,
+                        probatio.Optional(
+                            "mul", default=defaults["mul"]
+                        ): selector.NumberSelector(
+                            selector.NumberSelectorConfig(
+                                mode=selector.NumberSelectorMode.BOX,
+                            )
+                        ),
+                        probatio.Optional(
+                            "div", default=defaults["div"]
+                        ): selector.NumberSelector(
+                            selector.NumberSelectorConfig(
+                                mode=selector.NumberSelectorMode.BOX,
+                            )
+                        ),
+                        probatio.Optional(
+                            "add", default=defaults["add"]
+                        ): selector.NumberSelector(
+                            selector.NumberSelectorConfig(
+                                mode=selector.NumberSelectorMode.BOX,
+                            )
+                        ),
+                        probatio.Optional(
+                            "min",
+                            description={"suggested_value": defaults["min"]},
+                        ): selector.NumberSelector(
+                            selector.NumberSelectorConfig(
+                                mode=selector.NumberSelectorMode.BOX,
+                            )
+                        ),
+                        probatio.Optional(
+                            "max",
+                            description={"suggested_value": defaults["max"]},
+                        ): selector.NumberSelector(
+                            selector.NumberSelectorConfig(
+                                mode=selector.NumberSelectorMode.BOX,
+                            )
+                        ),
+                        probatio.Optional(
+                            "map_text", default=defaults["map_text"]
+                        ): selector.TextSelector(
+                            selector.TextSelectorConfig(multiline=True)
+                        ),
+                    }
+                ),
+                SectionConfig(collapsed=not expand_structured),
+            ),
+            probatio.Optional(SECTION_ADDRESSING): section(
+                probatio.Schema(
+                    {
+                        probatio.Optional(
+                            "can_header", default=defaults["can_header"]
+                        ): selector.TextSelector(),
+                        probatio.Optional(
+                            "can_filter", default=defaults["can_filter"]
+                        ): selector.TextSelector(),
+                        probatio.Optional(
+                            "init_extra", default=defaults["init_extra"]
+                        ): selector.TextSelector(
+                            selector.TextSelectorConfig(multiline=True)
+                        ),
+                    }
+                ),
+                SectionConfig(collapsed=not expand_addressing),
+            ),
+            probatio.Optional(SECTION_DISPLAY): section(
+                probatio.Schema(
+                    {
+                        probatio.Optional(
+                            "unit", default=defaults["unit"]
+                        ): selector.TextSelector(),
+                        probatio.Optional(
+                            "device_class", default=defaults["device_class"] or ""
+                        ): probatio.Any(
+                            None,
+                            selector.SelectSelector(
+                                selector.SelectSelectorConfig(
+                                    options=_device_class_options(),
+                                    mode=selector.SelectSelectorMode.DROPDOWN,
+                                )
+                            ),
+                        ),
+                        probatio.Optional(
+                            "state_class", default=defaults["state_class"] or ""
+                        ): probatio.Any(
+                            None,
+                            selector.SelectSelector(
+                                selector.SelectSelectorConfig(
+                                    options=_state_class_options(),
+                                    mode=selector.SelectSelectorMode.DROPDOWN,
+                                )
+                            ),
+                        ),
+                        probatio.Optional(
+                            "min_value",
+                            description={"suggested_value": defaults.get("min_value")},
+                        ): selector.NumberSelector(
+                            selector.NumberSelectorConfig(
+                                mode=selector.NumberSelectorMode.BOX,
+                            )
+                        ),
+                        probatio.Optional(
+                            "max_value",
+                            description={"suggested_value": defaults.get("max_value")},
+                        ): selector.NumberSelector(
+                            selector.NumberSelectorConfig(
+                                mode=selector.NumberSelectorMode.BOX,
+                            )
+                        ),
+                        probatio.Optional(
+                            "expected_bytes",
+                            default=defaults.get("expected_bytes", 0),
+                        ): selector.NumberSelector(
+                            selector.NumberSelectorConfig(
+                                min=0,
+                                max=64,
+                                step=1,
+                                mode=selector.NumberSelectorMode.BOX,
+                                unit_of_measurement="bytes",
+                            )
+                        ),
+                    }
+                ),
+                SectionConfig(collapsed=True),
+            ),
+            probatio.Optional("remove", default=False): bool,
+        }
+    )
+
+
+class Elm327ObdiiConfigFlow(ConfigFlow, domain=DOMAIN):
+    """Handle the initial setup and reconfiguration flows."""
 
     VERSION = 1
 
@@ -118,8 +473,9 @@ class Elm327ObdiiConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
         self.atrv_supported: bool = True
         self._uuid_read: str = DEFAULT_UUID_READ
         self._uuid_write: str = DEFAULT_UUID_WRITE
-        self._discovered_characteristics: list = []
+        self._discovered_characteristics: list[BleakGATTCharacteristic] = []
         self._profile_config: ProfileConfig = ProfileConfig()
+        self._existing_profile: ProfileConfig | None = None
         self._selected_standard_pids: list[str] = []
         self._scanned_supported: list[str] | None = None
         self._wican_profiles: dict[str, dict[str, Any]] = {}
@@ -147,35 +503,11 @@ class Elm327ObdiiConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
             5.0,
         )
 
-    @override
-    async def async_step_bluetooth(
-        self, discovery_info: BluetoothServiceInfoBleak
-    ) -> config_entries.ConfigFlowResult:
-        """Handle bluetooth discovery - just record the device and ask the user to confirm."""
-        await self.async_set_unique_id(format_mac(discovery_info.address))
-        self._abort_if_unique_id_configured()
-        self._address = discovery_info.address
-        self._title = human_readable_name(
-            None, discovery_info.name, discovery_info.address
+    async def _probe_and_route(self, ble_device: BLEDevice) -> ConfigFlowResult:
+        """Probe ``ble_device`` and route to manual UUID selection or vehicle setup."""
+        result = await self._test_connection(
+            ble_device, self._uuid_write, self._uuid_read
         )
-        self._discovery_info = discovery_info
-        self.context["title_placeholders"] = {"name": self._title}
-        return await self.async_step_bluetooth_confirm()
-
-    async def async_step_bluetooth_confirm(
-        self, user_input: dict[str, Any] | None = None
-    ) -> config_entries.ConfigFlowResult:
-        """Confirm a discovered ELM327 adapter and probe it on submit."""
-        assert self._discovery_info is not None
-        if user_input is None:
-            self._set_confirm_only()
-            return self.async_show_form(
-                step_id="bluetooth_confirm",
-                description_placeholders=self.context["title_placeholders"],
-            )
-
-        ble_device = self._discovery_info.device
-        result = await self._test_connection(ble_device)
         self._uuid_write = result.uuid_write
         self._uuid_read = result.uuid_read
         self._scanned_supported = result.scanned_supported
@@ -190,9 +522,41 @@ class Elm327ObdiiConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
         return await self.async_step_vehicle()
 
     @override
+    async def async_step_bluetooth(
+        self, discovery_info: BluetoothServiceInfoBleak
+    ) -> ConfigFlowResult:
+        """Handle bluetooth discovery and ask the user to confirm."""
+        await self.async_set_unique_id(format_mac(discovery_info.address))
+        self._abort_if_unique_id_configured()
+        self._address = discovery_info.address
+        self._title = _format_device_name(discovery_info.name, discovery_info.address)
+        self._discovery_info = discovery_info
+        self.context["title_placeholders"] = {"name": self._title}
+        return await self.async_step_bluetooth_confirm()
+
+    async def async_step_bluetooth_confirm(
+        self, user_input: dict[str, Any] | None = None
+    ) -> ConfigFlowResult:
+        """Confirm a discovered ELM327 adapter and probe it on submit."""
+        assert self._discovery_info is not None
+        assert self._address is not None
+        if user_input is None:
+            self._set_confirm_only()
+            return self.async_show_form(
+                step_id="bluetooth_confirm",
+                description_placeholders=self.context["title_placeholders"],
+            )
+
+        ble_device = async_ble_device_from_address(self.hass, self._address)
+        if ble_device is None:
+            return self.async_abort(reason="device_not_found")
+
+        return await self._probe_and_route(ble_device)
+
+    @override
     async def async_step_user(
         self, user_input: dict[str, Any] | None = None
-    ) -> config_entries.ConfigFlowResult:
+    ) -> ConfigFlowResult:
         """Standard user setup step - pick a discovered BLE device."""
         errors: dict[str, str] = {}
         if user_input is not None:
@@ -207,24 +571,12 @@ class Elm327ObdiiConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
             if not ble_device:
                 errors["base"] = "device_not_found"
             else:
-                self._title = human_readable_name(None, ble_device.name or self._address, self._address)
-                result = await self._test_connection(ble_device)
-                self._uuid_write = result.uuid_write
-                self._uuid_read = result.uuid_read
-                self._scanned_supported = result.scanned_supported
-
-                if result.success is None:
-                    self._discovered_characteristics = await async_get_characteristics(
-                        ble_device
-                    )
-                    return await self.async_step_connection()
-
-                self.atrv_supported = result.success
-                return await self.async_step_vehicle()
+                self._title = _format_device_name(ble_device.name, self._address)
+                return await self._probe_and_route(ble_device)
 
         current_ids = self._async_current_ids(include_ignore=False)
         devices = {
-            dev.address: human_readable_name(None, dev.name, dev.address)
+            dev.address: _format_device_name(dev.name, dev.address)
             for dev in async_discovered_service_info(self.hass)
             if format_mac(dev.address) not in current_ids
         }
@@ -233,14 +585,73 @@ class Elm327ObdiiConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
 
         return self.async_show_form(
             step_id="user",
-            data_schema=vol.Schema({vol.Required(CONF_ADDRESS): vol.In(devices)}),
+            data_schema=probatio.Schema(
+                {probatio.Required(CONF_ADDRESS): probatio.In(devices)}
+            ),
+            errors=errors,
+        )
+
+    async def async_step_reconfigure(
+        self, user_input: dict[str, Any] | None = None
+    ) -> ConfigFlowResult:
+        """Handle reconfiguration of adapter, GATT UUIDs, or vehicle profile."""
+        reconfigure_entry = self._get_reconfigure_entry()
+        current_address: str = reconfigure_entry.data[CONF_ADDRESS]
+        if self._existing_profile is None:
+            self._existing_profile = ProfileConfig.from_dict(
+                reconfigure_entry.options[CONF_PROFILE]
+            )
+            self._address = current_address
+            self._title = reconfigure_entry.title
+            self._uuid_read = reconfigure_entry.data[CONF_UUID_READ]
+            self._uuid_write = reconfigure_entry.data[CONF_UUID_WRITE]
+            self.atrv_supported = reconfigure_entry.data[CONF_ATRV_SUPPORTED]
+
+        errors: dict[str, str] = {}
+        if user_input is not None:
+            selected_address: str = user_input[CONF_ADDRESS]
+            selected_uid = format_mac(selected_address)
+            if selected_uid != reconfigure_entry.unique_id:
+                await self.async_set_unique_id(selected_uid, raise_on_progress=False)
+                self._abort_if_unique_id_configured()
+                self._uuid_read = DEFAULT_UUID_READ
+                self._uuid_write = DEFAULT_UUID_WRITE
+            ble_device = async_ble_device_from_address(self.hass, selected_address)
+            if ble_device is None:
+                errors["base"] = "device_not_found"
+            else:
+                self._address = selected_address
+                if selected_uid != reconfigure_entry.unique_id:
+                    self._title = _format_device_name(ble_device.name, selected_address)
+                return await self._probe_and_route(ble_device)
+
+        other_ids = {
+            uid
+            for uid in self._async_current_ids(include_ignore=False)
+            if uid != reconfigure_entry.unique_id
+        }
+        devices: dict[str, str] = {current_address: reconfigure_entry.title}
+        for dev in async_discovered_service_info(self.hass):
+            if format_mac(dev.address) not in other_ids:
+                devices[dev.address] = _format_device_name(dev.name, dev.address)
+
+        return self.async_show_form(
+            step_id="reconfigure",
+            data_schema=probatio.Schema(
+                {
+                    probatio.Required(
+                        CONF_ADDRESS, default=current_address
+                    ): probatio.In(devices)
+                }
+            ),
             errors=errors,
         )
 
     async def async_step_connection(
         self, user_input: dict[str, Any] | None = None
-    ) -> config_entries.ConfigFlowResult:
+    ) -> ConfigFlowResult:
         """Manual UUID selection when auto-detection fails."""
+        errors: dict[str, str] = {}
         if user_input is not None:
             self._uuid_write = user_input[CONF_UUID_WRITE]
             self._uuid_read = user_input[CONF_UUID_READ]
@@ -253,37 +664,45 @@ class Elm327ObdiiConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
             result = await self._test_connection(
                 ble_device, self._uuid_write, self._uuid_read
             )
-            self.atrv_supported = result.success if result.success is not None else True
-            self._uuid_write = result.uuid_write
-            self._uuid_read = result.uuid_read
-            self._scanned_supported = result.scanned_supported
-
-            return await self.async_step_vehicle()
+            if result.success is None:
+                errors["base"] = "cannot_connect"
+            else:
+                self.atrv_supported = result.success
+                self._uuid_write = result.uuid_write
+                self._uuid_read = result.uuid_read
+                self._scanned_supported = result.scanned_supported
+                return await self.async_step_vehicle()
 
         if not self._discovered_characteristics:
             return self.async_abort(reason="no_characteristics_found")
 
+        read_default, write_default = _select_characteristic_defaults(
+            self._discovered_characteristics, self._uuid_read, self._uuid_write
+        )
         options: list[SelectOptionDict] = [
             SelectOptionDict(
                 value=char.uuid,
-                label=f"{char.description or 'Unknown Characteristic'} ({char.uuid.split('-')[0]})",
+                label=(
+                    f"{char.description or 'Unknown Characteristic'} "
+                    f"({char.uuid.split('-')[0]})"
+                ),
             )
             for char in self._discovered_characteristics
         ]
 
         return self.async_show_form(
             step_id="connection",
-            data_schema=vol.Schema(
+            data_schema=probatio.Schema(
                 {
-                    vol.Required(
-                        CONF_UUID_READ, default=self._uuid_read
+                    probatio.Required(
+                        CONF_UUID_READ, default=read_default
                     ): selector.SelectSelector(
                         selector.SelectSelectorConfig(
                             options=options, mode=selector.SelectSelectorMode.DROPDOWN
                         )
                     ),
-                    vol.Required(
-                        CONF_UUID_WRITE, default=self._uuid_write
+                    probatio.Required(
+                        CONF_UUID_WRITE, default=write_default
                     ): selector.SelectSelector(
                         selector.SelectSelectorConfig(
                             options=options, mode=selector.SelectSelectorMode.DROPDOWN
@@ -291,15 +710,20 @@ class Elm327ObdiiConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
                     ),
                 }
             ),
+            errors=errors,
         )
 
     async def async_step_vehicle(
         self, user_input: dict[str, Any] | None = None
-    ) -> config_entries.ConfigFlowResult:
-        """Choose: none (standard PIDs only), import WiCAN, or import OBDb."""
+    ) -> ConfigFlowResult:
+        """Choose: keep existing (reconfigure), standard only, WiCAN, or OBDb."""
         errors: dict[str, str] = {}
+        is_reconfigure = self.source == SOURCE_RECONFIGURE
         if user_input is not None:
             choice = user_input["profile"]
+
+            if choice == _KEEP_PROFILE and self._existing_profile is not None:
+                return self._async_finish_entry(self._existing_profile)
 
             if choice == _NO_PROFILE:
                 self._profile_config = ProfileConfig()
@@ -322,20 +746,34 @@ class Elm327ObdiiConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
             errors["base"] = "obdb_fetch_failed"
             self._obdb_fetch_failed = False
 
-        options: list[SelectOptionDict] = [
-            SelectOptionDict(value=_NO_PROFILE, label="None / Standard OBD-II Only"),
-            SelectOptionDict(value=_IMPORT_OBDB, label="Import from OBDb community..."),
-            SelectOptionDict(
-                value=_IMPORT_WICAN, label="Import from WiCAN repository..."
-            ),
-        ]
+        options: list[SelectOptionDict] = []
+        if is_reconfigure:
+            options.append(
+                SelectOptionDict(
+                    value=_KEEP_PROFILE, label="Keep current vehicle profile"
+                )
+            )
+        options.extend(
+            [
+                SelectOptionDict(
+                    value=_NO_PROFILE, label="None / Standard OBD-II Only"
+                ),
+                SelectOptionDict(
+                    value=_IMPORT_OBDB, label="Import from OBDb community..."
+                ),
+                SelectOptionDict(
+                    value=_IMPORT_WICAN, label="Import from WiCAN repository..."
+                ),
+            ]
+        )
+        default_choice = _KEEP_PROFILE if is_reconfigure else _NO_PROFILE
 
         return self.async_show_form(
             step_id="vehicle",
-            data_schema=vol.Schema(
+            data_schema=probatio.Schema(
                 {
-                    vol.Required(
-                        "profile", default=_NO_PROFILE
+                    probatio.Required(
+                        "profile", default=default_choice
                     ): selector.SelectSelector(
                         selector.SelectSelectorConfig(
                             options=options, mode=selector.SelectSelectorMode.DROPDOWN
@@ -348,7 +786,7 @@ class Elm327ObdiiConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
 
     async def async_step_wican(
         self, user_input: dict[str, Any] | None = None
-    ) -> config_entries.ConfigFlowResult:
+    ) -> ConfigFlowResult:
         """Fetch WiCAN profiles and let the user pick one to import."""
         if user_input is not None:
             choice = user_input["profile"]
@@ -362,8 +800,9 @@ class Elm327ObdiiConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
                 self._profile_config = ProfileConfig()
             return await self.async_step_standard_pids()
 
-        session = async_get_clientsession(self.hass)
-        self._wican_profiles = await fetch_wican_profiles(session)
+        if not self._wican_profiles:
+            session = async_get_clientsession(self.hass)
+            self._wican_profiles = await fetch_wican_profiles(session)
 
         if not self._wican_profiles:
             self._wican_fetch_failed = True
@@ -380,9 +819,9 @@ class Elm327ObdiiConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
 
         return self.async_show_form(
             step_id="wican",
-            data_schema=vol.Schema(
+            data_schema=probatio.Schema(
                 {
-                    vol.Required(
+                    probatio.Required(
                         "profile", default=profile_options[0]["value"]
                     ): selector.SelectSelector(
                         selector.SelectSelectorConfig(
@@ -395,7 +834,7 @@ class Elm327ObdiiConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
 
     async def async_step_obdb_make(
         self, user_input: dict[str, Any] | None = None
-    ) -> config_entries.ConfigFlowResult:
+    ) -> ConfigFlowResult:
         """Fetch OBDb vehicle catalog from GitHub and let the user pick a make."""
         if user_input is not None:
             if user_input["make"] == _ACTION_BACK:
@@ -420,9 +859,9 @@ class Elm327ObdiiConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
 
         return self.async_show_form(
             step_id="obdb_make",
-            data_schema=vol.Schema(
+            data_schema=probatio.Schema(
                 {
-                    vol.Required(
+                    probatio.Required(
                         "make", default=make_options[0]["value"]
                     ): selector.SelectSelector(
                         selector.SelectSelectorConfig(
@@ -435,7 +874,7 @@ class Elm327ObdiiConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
 
     async def async_step_obdb_model(
         self, user_input: dict[str, Any] | None = None
-    ) -> config_entries.ConfigFlowResult:
+    ) -> ConfigFlowResult:
         """Let the user pick a model within the selected make."""
         if user_input is not None:
             if user_input["model"] == _ACTION_BACK:
@@ -453,11 +892,13 @@ class Elm327ObdiiConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
 
         return self.async_show_form(
             step_id="obdb_model",
-            data_schema=vol.Schema(
+            data_schema=probatio.Schema(
                 {
-                    vol.Required(
+                    probatio.Required(
                         "model",
-                        default=model_options[0]["value"] if model_options else "",
+                        default=(
+                            model_options[0]["value"] if model_options else _ACTION_BACK
+                        ),
                     ): selector.SelectSelector(
                         selector.SelectSelectorConfig(
                             options=options, mode=selector.SelectSelectorMode.DROPDOWN
@@ -469,7 +910,7 @@ class Elm327ObdiiConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
 
     async def async_step_obdb_year(
         self, user_input: dict[str, Any] | None = None
-    ) -> config_entries.ConfigFlowResult:
+    ) -> ConfigFlowResult:
         """Fetch vehicle signalset and let the user pick a model year."""
         make = self._obdb_selected_make
         model = self._obdb_selected_model
@@ -480,13 +921,19 @@ class Elm327ObdiiConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
             if year_str == _ACTION_BACK:
                 self._obdb_repo_default = None
                 return await self.async_step_obdb_model()
-            selected_year = int(year_str) if year_str != "all" else None
+            try:
+                selected_year = int(year_str) if year_str != "all" else None
+            except ValueError:
+                selected_year = None
 
             if self._obdb_repo_default is None:
                 session = async_get_clientsession(self.hass)
                 self._obdb_repo_default = await fetch_obdb_repo_default_json(
                     session, make, model, repo=repo
                 )
+            if self._obdb_repo_default is None:
+                self._obdb_fetch_failed = True
+                return await self.async_step_vehicle()
 
             self._profile_config = import_obdb_profile(
                 repo_default=self._obdb_repo_default,
@@ -514,9 +961,9 @@ class Elm327ObdiiConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
 
         return self.async_show_form(
             step_id="obdb_year",
-            data_schema=vol.Schema(
+            data_schema=probatio.Schema(
                 {
-                    vol.Required("year", default="all"): selector.SelectSelector(
+                    probatio.Required("year", default="all"): selector.SelectSelector(
                         selector.SelectSelectorConfig(
                             options=options, mode=selector.SelectSelectorMode.DROPDOWN
                         )
@@ -528,71 +975,53 @@ class Elm327ObdiiConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
 
     async def async_step_standard_pids(
         self, user_input: dict[str, Any] | None = None
-    ) -> config_entries.ConfigFlowResult:
+    ) -> ConfigFlowResult:
         """Multiselect standard Mode 01 PIDs."""
         if user_input is not None:
             self._selected_standard_pids = list(user_input["standard_pids"])
             return await self.async_step_custom_pids_select()
 
-        scanned = self._scanned_supported
-        if scanned:
-            candidate_names = scanned
-        else:
-            candidate_names = all_known_standard_pid_names()
+        candidate_names = self._scanned_supported or all_known_standard_pid_names()
 
         preselect_set = set(RECOMMENDED_DEFAULTS) | set(
             self._profile_config.standard_pids
         )
-        # Iterate over candidate_names (sorted) for deterministic order.
         preselect = [n for n in candidate_names if n in preselect_set]
-
-        options = [
-            SelectOptionDict(value=o["value"], label=o["label"])
-            for o in standard_pid_options(candidate_names)
-        ]
 
         return self.async_show_form(
             step_id="standard_pids",
-            data_schema=vol.Schema(
-                {
-                    vol.Required(
-                        "standard_pids", default=preselect
-                    ): selector.SelectSelector(
-                        selector.SelectSelectorConfig(
-                            options=options,
-                            mode=selector.SelectSelectorMode.DROPDOWN,
-                            multiple=True,
-                        )
-                    )
-                }
-            ),
+            data_schema=_build_standard_pids_schema(candidate_names, preselect),
         )
 
     async def async_step_custom_pids_select(
         self, user_input: dict[str, Any] | None = None
-    ) -> config_entries.ConfigFlowResult:
+    ) -> ConfigFlowResult:
         """Multiselect which custom PIDs from the profile to enable."""
         if not self._profile_config.custom_pids:
             profile = ProfileConfig(
                 standard_pids=list(self._selected_standard_pids),
                 custom_pids=[],
             )
-            return self._async_create_entry(profile)
+            return self._async_finish_entry(profile)
+
+        # Deduplicate imported custom PIDs by id to guarantee unique options/entities.
+        unique_pids: list[CustomPid] = []
+        seen_ids: set[str] = set()
+        for pid in self._profile_config.custom_pids:
+            if pid.id not in seen_ids:
+                seen_ids.add(pid.id)
+                unique_pids.append(pid)
 
         if user_input is not None:
             selected_ids = set(user_input["custom_pids"])
-            selected_custom = [
-                pid
-                for pid in self._profile_config.custom_pids
-                if pid.id in selected_ids
-            ]
+            selected_custom = [pid for pid in unique_pids if pid.id in selected_ids]
             profile = ProfileConfig(
                 standard_pids=list(self._selected_standard_pids),
                 custom_pids=selected_custom,
             )
-            return self._async_create_entry(profile)
+            return self._async_finish_entry(profile)
 
-        sorted_pids = sorted(self._profile_config.custom_pids, key=lambda p: p.name)
+        sorted_pids = sorted(unique_pids, key=lambda p: p.name)
         options = [
             SelectOptionDict(
                 value=pid.id,
@@ -604,9 +1033,9 @@ class Elm327ObdiiConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
 
         return self.async_show_form(
             step_id="custom_pids_select",
-            data_schema=vol.Schema(
+            data_schema=probatio.Schema(
                 {
-                    vol.Required(
+                    probatio.Required(
                         "custom_pids", default=preselect
                     ): selector.SelectSelector(
                         selector.SelectSelectorConfig(
@@ -619,18 +1048,31 @@ class Elm327ObdiiConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
             ),
         )
 
-    def _async_create_entry(
-        self, profile: ProfileConfig
-    ) -> config_entries.ConfigFlowResult:
-        """Create the config entry with device data + profile + battery defaults."""
+    def _async_finish_entry(self, profile: ProfileConfig) -> ConfigFlowResult:
+        """Create or reconfigure the config entry with device data and profile."""
+        assert self._address is not None
+        data = {
+            CONF_ADDRESS: self._address,
+            CONF_ATRV_SUPPORTED: self.atrv_supported,
+            CONF_UUID_READ: self._uuid_read,
+            CONF_UUID_WRITE: self._uuid_write,
+        }
+        if self.source == SOURCE_RECONFIGURE:
+            reconfigure_entry = self._get_reconfigure_entry()
+            return self.async_update_reload_and_abort(
+                reconfigure_entry,
+                unique_id=format_mac(self._address),
+                title=self._title,
+                data=data,
+                options={
+                    **reconfigure_entry.options,
+                    CONF_PROFILE: profile.to_dict(),
+                },
+            )
+
         return self.async_create_entry(
             title=self._title,
-            data={
-                CONF_ADDRESS: self._address,
-                CONF_ATRV_SUPPORTED: self.atrv_supported,
-                CONF_UUID_READ: self._uuid_read,
-                CONF_UUID_WRITE: self._uuid_write,
-            },
+            data=data,
             options={
                 CONF_PROFILE: profile.to_dict(),
                 CONF_VOLTAGE_CHECK: True,
@@ -645,26 +1087,35 @@ class Elm327ObdiiConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
     @override
     def async_get_options_flow(
         config_entry: Elm327ObdiiConfigEntry,
-    ) -> config_entries.OptionsFlow:
+    ) -> OptionsFlowWithReload:
         """Create the options flow."""
-        return Elm327ObdiiOptionsFlow(config_entry)
+        return Elm327ObdiiOptionsFlow()
 
 
-class Elm327ObdiiOptionsFlow(config_entries.OptionsFlow):
+class Elm327ObdiiOptionsFlow(OptionsFlowWithReload):
     """Handle options adjustment post-setup."""
 
-    def __init__(self, config_entry: Elm327ObdiiConfigEntry) -> None:
-        """Initialize options flow state."""
-        super().__init__()
-        self._options = dict(config_entry.options)
-        self._profile = ProfileConfig.from_dict(self._options[CONF_PROFILE])
+    def __init__(self) -> None:
+        """Initialize options flow state lazily from ``self.config_entry``."""
+        self._initialized: bool = False
+        self._options: dict[str, Any] = {}
+        self._profile: ProfileConfig = ProfileConfig()
+        self._staged_custom_pids: list[CustomPid] | None = None
         self._editing_pid_id: str | None = None
         self._dirty: bool = False
 
+    def _ensure_initialized(self) -> None:
+        """Load a deep copy of current options once ``self.config_entry`` is ready."""
+        if not self._initialized:
+            self._options = copy.deepcopy(dict(self.config_entry.options))
+            self._profile = ProfileConfig.from_dict(self._options[CONF_PROFILE])
+            self._initialized = True
+
     async def async_step_init(
         self, user_input: dict[str, Any] | None = None
-    ) -> config_entries.ConfigFlowResult:
+    ) -> ConfigFlowResult:
         """Show the main options menu."""
+        self._ensure_initialized()
         return self.async_show_menu(
             step_id="init",
             menu_options=["battery", "standard_pids", "custom_pids"],
@@ -672,8 +1123,9 @@ class Elm327ObdiiOptionsFlow(config_entries.OptionsFlow):
 
     async def async_step_battery(
         self, user_input: dict[str, Any] | None = None
-    ) -> config_entries.ConfigFlowResult:
+    ) -> ConfigFlowResult:
         """Configure the 12V auxiliary battery guard (voltage check + thresholds)."""
+        self._ensure_initialized()
         errors: dict[str, str] = {}
         if user_input is not None:
             if user_input[CONF_VOLTAGE_ON] <= user_input[CONF_VOLTAGE_OFF]:
@@ -684,25 +1136,26 @@ class Elm327ObdiiOptionsFlow(config_entries.OptionsFlow):
                         CONF_VOLTAGE_CHECK: user_input[CONF_VOLTAGE_CHECK],
                         CONF_VOLTAGE_ON: user_input[CONF_VOLTAGE_ON],
                         CONF_VOLTAGE_OFF: user_input[CONF_VOLTAGE_OFF],
-                        CONF_GRACE_PERIOD: user_input[CONF_GRACE_PERIOD],
+                        CONF_GRACE_PERIOD: int(user_input[CONF_GRACE_PERIOD]),
                     }
                 )
                 return self._async_save_options()
 
+        source = user_input or self._options
         return self.async_show_form(
             step_id="battery",
             errors=errors,
-            data_schema=vol.Schema(
+            data_schema=probatio.Schema(
                 {
-                    vol.Required(
+                    probatio.Required(
                         CONF_VOLTAGE_CHECK,
-                        default=(user_input or self._options).get(
+                        default=source.get(
                             CONF_VOLTAGE_CHECK, self._options[CONF_VOLTAGE_CHECK]
                         ),
                     ): selector.BooleanSelector(),
-                    vol.Required(
+                    probatio.Required(
                         CONF_VOLTAGE_ON,
-                        default=(user_input or self._options).get(
+                        default=source.get(
                             CONF_VOLTAGE_ON, self._options[CONF_VOLTAGE_ON]
                         ),
                     ): selector.NumberSelector(
@@ -710,9 +1163,9 @@ class Elm327ObdiiOptionsFlow(config_entries.OptionsFlow):
                             min=10.0, max=15.0, step=0.1, unit_of_measurement="V"
                         )
                     ),
-                    vol.Required(
+                    probatio.Required(
                         CONF_VOLTAGE_OFF,
-                        default=(user_input or self._options).get(
+                        default=source.get(
                             CONF_VOLTAGE_OFF, self._options[CONF_VOLTAGE_OFF]
                         ),
                     ): selector.NumberSelector(
@@ -720,9 +1173,9 @@ class Elm327ObdiiOptionsFlow(config_entries.OptionsFlow):
                             min=10.0, max=15.0, step=0.1, unit_of_measurement="V"
                         )
                     ),
-                    vol.Required(
+                    probatio.Required(
                         CONF_GRACE_PERIOD,
-                        default=(user_input or self._options).get(
+                        default=source.get(
                             CONF_GRACE_PERIOD, self._options[CONF_GRACE_PERIOD]
                         ),
                     ): selector.NumberSelector(
@@ -736,11 +1189,11 @@ class Elm327ObdiiOptionsFlow(config_entries.OptionsFlow):
 
     async def async_step_standard_pids(
         self, user_input: dict[str, Any] | None = None
-    ) -> config_entries.ConfigFlowResult:
+    ) -> ConfigFlowResult:
         """Multiselect standard PIDs, with live ECU re-scan for supported ones."""
+        self._ensure_initialized()
         if user_input is not None:
             self._profile.standard_pids = list(user_input["standard_pids"])
-            self._options[CONF_PROFILE] = self._profile.to_dict()
             return self._async_save_options()
 
         scanned: list[str] | None = None
@@ -748,51 +1201,51 @@ class Elm327ObdiiOptionsFlow(config_entries.OptionsFlow):
         if coordinator is not None:
             try:
                 scanned = await coordinator.async_scan_supported_standard_pids()
-            except UpdateFailed as err:
+            except HomeAssistantError as err:
                 _LOGGER.warning(
                     "Could not scan supported PIDs (car might be off): %s", err
                 )
                 scanned = None
 
         if scanned:
-            candidate_names = scanned
+            # Preserve any currently enabled standard PIDs even if the ECU
+            # bitmap scan omitted them.
+            existing_valid = [
+                name
+                for name in self._profile.standard_pids
+                if get_standard_command(name) is not None
+            ]
+            candidate_names = sorted(set(scanned) | set(existing_valid))
         else:
             candidate_names = all_known_standard_pid_names()
 
         preselect = [n for n in self._profile.standard_pids if n in candidate_names]
 
-        options = [
-            SelectOptionDict(value=o["value"], label=o["label"])
-            for o in standard_pid_options(candidate_names)
-        ]
-
         return self.async_show_form(
             step_id="standard_pids",
-            data_schema=vol.Schema(
-                {
-                    vol.Required(
-                        "standard_pids", default=preselect
-                    ): selector.SelectSelector(
-                        selector.SelectSelectorConfig(
-                            options=options,
-                            mode=selector.SelectSelectorMode.DROPDOWN,
-                            multiple=True,
-                        )
-                    )
-                }
-            ),
+            data_schema=_build_standard_pids_schema(candidate_names, preselect),
         )
 
     async def async_step_custom_pids(
         self, user_input: dict[str, Any] | None = None
-    ) -> config_entries.ConfigFlowResult:
+    ) -> ConfigFlowResult:
         """List existing custom PIDs and route to add/edit/delete."""
+        self._ensure_initialized()
+        if self._staged_custom_pids is None:
+            self._staged_custom_pids = copy.deepcopy(self._profile.custom_pids)
+            self._dirty = False
+
         if user_input is not None:
             action = user_input["action"]
             if action == _ACTION_APPLY:
-                self._options[CONF_PROFILE] = self._profile.to_dict()
+                self._profile.custom_pids = self._staged_custom_pids
+                self._staged_custom_pids = None
+                self._dirty = False
                 return self._async_save_options()
             if action == _ACTION_BACK:
+                # Explicitly discard staged custom PID changes.
+                self._staged_custom_pids = None
+                self._dirty = False
                 return await self.async_step_init()
             if action == _ACTION_ADD:
                 self._editing_pid_id = None
@@ -809,7 +1262,7 @@ class Elm327ObdiiOptionsFlow(config_entries.OptionsFlow):
             SelectOptionDict(value=_ACTION_ADD, label="+ Add new custom PID")
         )
         for pid in sorted(
-            self._profile.custom_pids,
+            self._staged_custom_pids,
             key=lambda p: (p.can_header or "", p.can_filter or "", p.name),
         ):
             header_str = f" [{pid.can_header}]" if pid.can_header else ""
@@ -820,9 +1273,9 @@ class Elm327ObdiiOptionsFlow(config_entries.OptionsFlow):
 
         return self.async_show_form(
             step_id="custom_pids",
-            data_schema=vol.Schema(
+            data_schema=probatio.Schema(
                 {
-                    vol.Required(
+                    probatio.Required(
                         "action",
                         default=_ACTION_APPLY if self._dirty else _ACTION_ADD,
                     ): selector.SelectSelector(
@@ -836,105 +1289,51 @@ class Elm327ObdiiOptionsFlow(config_entries.OptionsFlow):
 
     async def async_step_custom_pid_edit(
         self, user_input: dict[str, Any] | None = None
-    ) -> config_entries.ConfigFlowResult:
+    ) -> ConfigFlowResult:
         """Add or edit a single custom PID using the hybrid fmt editor."""
-        errors: dict[str, str] = {}
+        self._ensure_initialized()
+        if self._staged_custom_pids is None:
+            self._staged_custom_pids = copy.deepcopy(self._profile.custom_pids)
 
+        errors: dict[str, str] = {}
         existing: CustomPid | None = None
         if self._editing_pid_id is not None:
             existing = next(
-                (p for p in self._profile.custom_pids if p.id == self._editing_pid_id),
+                (p for p in self._staged_custom_pids if p.id == self._editing_pid_id),
                 None,
             )
             if existing is None:
                 return await self.async_step_custom_pids()
 
+        flat_input: dict[str, Any] = {}
         if user_input is not None:
-            flat_input: dict[str, Any] = {}
-            for key, val in user_input.items():
-                if isinstance(val, dict):
-                    flat_input.update(val)
-                else:
-                    flat_input[key] = val
-
+            flat_input = _flatten_pid_input(user_input)
             if flat_input.get("remove"):
                 if existing is not None:
-                    self._profile.custom_pids = [
-                        p for p in self._profile.custom_pids if p.id != existing.id
+                    self._staged_custom_pids = [
+                        p for p in self._staged_custom_pids if p.id != existing.id
                     ]
                     self._dirty = True
                 return await self.async_step_custom_pids()
 
-            mode = (flat_input.get("mode") or "").strip().upper()
-            query = (flat_input.get("query") or "").strip().upper()
-            if not is_hex(mode) or len(mode) != 2:
-                errors["mode"] = "invalid_hex"
-            if not is_hex(query):
-                errors["query"] = "invalid_hex"
-
-            can_header = (flat_input.get("can_header") or "").strip().upper()
-            can_filter = (flat_input.get("can_filter") or "").strip().upper()
-            if can_header and not is_hex(can_header):
-                errors["can_header"] = "invalid_hex"
-            if can_filter and not is_hex(can_filter):
-                errors["can_filter"] = "invalid_hex"
-
-            fmt_input = flat_input
-            if existing is not None and (
-                flat_input.get("formula") or ""
-            ).strip() == fmt_to_string(existing.fmt or {}):
-                fmt_input = {**flat_input, "formula": ""}
-            fmt = form_input_to_fmt_from_hybrid(fmt_input)
-            if fmt is None:
-                errors["formula"] = "invalid_formula"
-            else:
-                try:
-                    validate_fmt(fmt)
-                except FmtValidationError as err:
-                    errors["formula"] = "invalid_formula"
-                    _LOGGER.debug("fmt validation failed: %s", err)
-
-            if not errors and fmt is not None:
-                pid_id = existing.id if existing is not None else uuid.uuid4().hex
-                pid = CustomPid(
-                    id=pid_id,
-                    name=(flat_input.get("pid_name") or "").strip() or "Unnamed",
-                    mode=mode,
-                    query=query,
-                    fmt=fmt,
-                    can_header=can_header or None,
-                    can_filter=can_filter or None,
-                    init_extra=(flat_input.get("init_extra") or "").strip() or None,
-                    unit=(flat_input.get("unit") or "").strip() or None,
-                    device_class=flat_input.get("device_class") or None,
-                    state_class=flat_input.get("state_class") or None,
-                    min_value=as_float(flat_input.get("min_value")),
-                    max_value=as_float(flat_input.get("max_value")),
-                    expected_bytes=int(flat_input.get("expected_bytes") or 0),
-                    model_years=existing.model_years if existing is not None else None,
-                    source=existing.source if existing is not None else "manual",
-                )
+            errors, pid = _validate_custom_pid_input(flat_input, existing)
+            if not errors and pid is not None:
                 if existing is not None:
-                    self._profile.custom_pids = [
+                    self._staged_custom_pids = [
                         pid if p.id == existing.id else p
-                        for p in self._profile.custom_pids
+                        for p in self._staged_custom_pids
                     ]
                 else:
-                    self._profile.custom_pids.append(pid)
+                    self._staged_custom_pids.append(pid)
                 self._dirty = True
                 return await self.async_step_custom_pids()
 
         if user_input is not None and errors:
             defaults = user_input_to_form_defaults(flat_input)
-            defaults.setdefault("min_value", as_float(flat_input.get("min_value")))
-            defaults.setdefault("max_value", as_float(flat_input.get("max_value")))
         else:
             defaults = (
                 pid_to_form_defaults(existing) if existing else empty_form_defaults()
             )
-            if existing is not None:
-                defaults.setdefault("min_value", existing.min_value)
-                defaults.setdefault("max_value", existing.max_value)
 
         return self.async_show_form(
             step_id="custom_pid_edit",
@@ -942,182 +1341,15 @@ class Elm327ObdiiOptionsFlow(config_entries.OptionsFlow):
                 "action": "Editing" if existing else "Adding",
                 "pid_name": existing.name if existing else "new PID",
             },
-            data_schema=vol.Schema(
-                {
-                    vol.Required(
-                        "pid_name", default=defaults["pid_name"]
-                    ): selector.TextSelector(),
-                    vol.Required(
-                        "mode", default=defaults["mode"]
-                    ): selector.TextSelector(),
-                    vol.Required(
-                        "query", default=defaults["query"]
-                    ): selector.TextSelector(),
-                    vol.Optional(
-                        "formula", default=defaults["formula"]
-                    ): selector.TextSelector(
-                        selector.TextSelectorConfig(multiline=True)
-                    ),
-                    vol.Optional(SECTION_STRUCTURED): section(
-                        vol.Schema(
-                            {
-                                vol.Optional(
-                                    "bix", default=defaults["bix"]
-                                ): selector.NumberSelector(
-                                    selector.NumberSelectorConfig(
-                                        min=0,
-                                        max=512,
-                                        step=1,
-                                        mode=selector.NumberSelectorMode.BOX,
-                                    )
-                                ),
-                                vol.Optional(
-                                    "len", default=defaults["len"]
-                                ): selector.NumberSelector(
-                                    selector.NumberSelectorConfig(
-                                        min=1,
-                                        max=64,
-                                        step=1,
-                                        mode=selector.NumberSelectorMode.BOX,
-                                    )
-                                ),
-                                vol.Optional("sign", default=defaults["sign"]): bool,
-                                vol.Optional("blsb", default=defaults["blsb"]): bool,
-                                vol.Optional(
-                                    "mul", default=defaults["mul"]
-                                ): selector.NumberSelector(
-                                    selector.NumberSelectorConfig(
-                                        mode=selector.NumberSelectorMode.BOX,
-                                    )
-                                ),
-                                vol.Optional(
-                                    "div", default=defaults["div"]
-                                ): selector.NumberSelector(
-                                    selector.NumberSelectorConfig(
-                                        mode=selector.NumberSelectorMode.BOX,
-                                    )
-                                ),
-                                vol.Optional(
-                                    "add", default=defaults["add"]
-                                ): selector.NumberSelector(
-                                    selector.NumberSelectorConfig(
-                                        mode=selector.NumberSelectorMode.BOX,
-                                    )
-                                ),
-                                vol.Optional(
-                                    "min",
-                                    description={"suggested_value": defaults["min"]},
-                                ): selector.NumberSelector(
-                                    selector.NumberSelectorConfig(
-                                        mode=selector.NumberSelectorMode.BOX,
-                                    )
-                                ),
-                                vol.Optional(
-                                    "max",
-                                    description={"suggested_value": defaults["max"]},
-                                ): selector.NumberSelector(
-                                    selector.NumberSelectorConfig(
-                                        mode=selector.NumberSelectorMode.BOX,
-                                    )
-                                ),
-                                vol.Optional(
-                                    "map_text", default=defaults["map_text"]
-                                ): selector.TextSelector(
-                                    selector.TextSelectorConfig(multiline=True)
-                                ),
-                            }
-                        ),
-                        {"collapsed": True},
-                    ),
-                    vol.Optional(SECTION_ADDRESSING): section(
-                        vol.Schema(
-                            {
-                                vol.Optional(
-                                    "can_header", default=defaults["can_header"]
-                                ): selector.TextSelector(),
-                                vol.Optional(
-                                    "can_filter", default=defaults["can_filter"]
-                                ): selector.TextSelector(),
-                                vol.Optional(
-                                    "init_extra", default=defaults["init_extra"]
-                                ): selector.TextSelector(
-                                    selector.TextSelectorConfig(multiline=True)
-                                ),
-                            }
-                        ),
-                        {"collapsed": True},
-                    ),
-                    vol.Optional(SECTION_DISPLAY): section(
-                        vol.Schema(
-                            {
-                                vol.Optional(
-                                    "unit", default=defaults["unit"]
-                                ): selector.TextSelector(),
-                                vol.Optional(
-                                    "device_class", default=defaults["device_class"]
-                                ): vol.Any(
-                                    None,
-                                    selector.SelectSelector(
-                                        selector.SelectSelectorConfig(
-                                            options=_device_class_options(),
-                                            mode=selector.SelectSelectorMode.DROPDOWN,
-                                        )
-                                    ),
-                                ),
-                                vol.Optional(
-                                    "state_class", default=defaults["state_class"]
-                                ): vol.Any(
-                                    None,
-                                    selector.SelectSelector(
-                                        selector.SelectSelectorConfig(
-                                            options=_state_class_options(),
-                                            mode=selector.SelectSelectorMode.DROPDOWN,
-                                        )
-                                    ),
-                                ),
-                                vol.Optional(
-                                    "min_value",
-                                    description={
-                                        "suggested_value": defaults.get("min_value")
-                                    },
-                                ): selector.NumberSelector(
-                                    selector.NumberSelectorConfig(
-                                        mode=selector.NumberSelectorMode.BOX,
-                                    )
-                                ),
-                                vol.Optional(
-                                    "max_value",
-                                    description={
-                                        "suggested_value": defaults.get("max_value")
-                                    },
-                                ): selector.NumberSelector(
-                                    selector.NumberSelectorConfig(
-                                        mode=selector.NumberSelectorMode.BOX,
-                                    )
-                                ),
-                                vol.Optional(
-                                    "expected_bytes",
-                                    default=defaults.get("expected_bytes", 0),
-                                ): selector.NumberSelector(
-                                    selector.NumberSelectorConfig(
-                                        min=0,
-                                        max=64,
-                                        step=1,
-                                        mode=selector.NumberSelectorMode.BOX,
-                                        unit_of_measurement="bytes",
-                                    )
-                                ),
-                            }
-                        ),
-                        {"collapsed": True},
-                    ),
-                    vol.Optional("remove", default=False): bool,
-                }
+            data_schema=_build_custom_pid_schema(
+                defaults,
+                expand_structured=SECTION_STRUCTURED in errors,
+                expand_addressing=SECTION_ADDRESSING in errors,
             ),
             errors=errors,
         )
 
-    def _async_save_options(self) -> config_entries.ConfigFlowResult:
-        """Write the working options back to the config entry."""
+    def _async_save_options(self) -> ConfigFlowResult:
+        """Write the committed options back to the config entry."""
         self._options[CONF_PROFILE] = self._profile.to_dict()
         return self.async_create_entry(title="", data=self._options)

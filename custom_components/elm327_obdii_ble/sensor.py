@@ -1,9 +1,8 @@
 """Sensor platform for the ELM327 OBD-II BLE integration."""
 
-from __future__ import annotations
-
 import logging
-from typing import TYPE_CHECKING, Any, Final, override
+import math
+from typing import Any, Final, override
 
 from elm327_obdii import (
     CustomPid,
@@ -18,6 +17,11 @@ from elm327_obdii import (
 )
 
 from homeassistant.components.sensor import (
+    DEVICE_CLASS_STATE_CLASSES,
+    DEVICE_CLASS_UNITS,
+    NON_NUMERIC_DEVICE_CLASSES,
+    STATE_CLASS_UNITS,
+    RestoreSensor,
     SensorDeviceClass,
     SensorEntity,
     SensorStateClass,
@@ -28,37 +32,15 @@ from homeassistant.helpers import entity_registry as er
 from homeassistant.helpers.entity_platform import AddConfigEntryEntitiesCallback
 from homeassistant.helpers.typing import StateType
 from homeassistant.util import slugify
+from homeassistant.util.enum import try_parse_enum
 
-from .const import CONF_PROFILE
-from .coordinator import Elm327ObdiiCoordinator
+from .const import CONF_ATRV_SUPPORTED, CONF_PROFILE
+from .coordinator import Elm327ObdiiConfigEntry, Elm327ObdiiCoordinator
 from .entity import Elm327ObdiiEntity
-
-if TYPE_CHECKING:
-    from . import Elm327ObdiiConfigEntry
 
 PARALLEL_UPDATES: Final[int] = 0
 
 _LOGGER = logging.getLogger(__name__)
-
-_DEVICE_CLASS_MAP: dict[str, SensorDeviceClass] = {
-    "battery": SensorDeviceClass.BATTERY,
-    "voltage": SensorDeviceClass.VOLTAGE,
-    "current": SensorDeviceClass.CURRENT,
-    "temperature": SensorDeviceClass.TEMPERATURE,
-    "pressure": SensorDeviceClass.PRESSURE,
-    "speed": SensorDeviceClass.SPEED,
-    "distance": SensorDeviceClass.DISTANCE,
-    "duration": SensorDeviceClass.DURATION,
-    "power": SensorDeviceClass.POWER,
-    "energy": SensorDeviceClass.ENERGY,
-    "volume": SensorDeviceClass.VOLUME,
-    "power_factor": SensorDeviceClass.POWER_FACTOR,
-}
-
-_STATE_CLASS_MAP: dict[str, SensorStateClass] = {
-    "measurement": SensorStateClass.MEASUREMENT,
-    "total_increasing": SensorStateClass.TOTAL_INCREASING,
-}
 
 _ADAPTER_STATE_OPTIONS = [
     PollingState.OUT_OF_RANGE.value,
@@ -66,6 +48,55 @@ _ADAPTER_STATE_OPTIONS = [
     PollingState.GRACE_PERIOD.value,
     PollingState.CAR_ON.value,
 ]
+
+_VOLTAGE_UNIT_ALIASES = frozenset({"v", "volt", "volts"})
+
+
+def _validated_sensor_classes(
+    device_class: SensorDeviceClass | None,
+    state_class: SensorStateClass | None,
+    unit: str | None,
+) -> tuple[SensorDeviceClass | None, SensorStateClass | None]:
+    """Drop device_class or state_class values that violate HA sensor rules."""
+    if (
+        device_class is not None
+        and (allowed_units := DEVICE_CLASS_UNITS.get(device_class)) is not None
+        and unit not in allowed_units
+    ):
+        device_class = None
+
+    if (
+        device_class is not None
+        and state_class is not None
+        and (allowed_state_classes := DEVICE_CLASS_STATE_CLASSES.get(device_class))
+        is not None
+        and state_class not in allowed_state_classes
+    ):
+        state_class = None
+
+    if (
+        state_class is not None
+        and (allowed_sc_units := STATE_CLASS_UNITS.get(state_class)) is not None
+        and unit not in allowed_sc_units
+    ):
+        state_class = None
+
+    return device_class, state_class
+
+
+def _is_multi_value_command(command: Any, units: list[str]) -> bool:
+    """Return True if a standard Mode 01 command returns multiple values."""
+    resolver = getattr(command, "resolver", None)
+    return len(units) > 1 or type(resolver).__name__ == "MultiFormula"
+
+
+def _is_finite_number(value: Any) -> bool:
+    """Return True if ``value`` is a finite int or float (excluding bool)."""
+    return (
+        isinstance(value, (int, float))
+        and not isinstance(value, bool)
+        and math.isfinite(value)
+    )
 
 
 async def async_setup_entry(
@@ -77,6 +108,8 @@ async def async_setup_entry(
     coordinator = entry.runtime_data
 
     profile = ProfileConfig.from_dict(entry.options[CONF_PROFILE])
+    uid_prefix = entry.unique_id or entry.entry_id
+    atrv_supported = bool(entry.data.get(CONF_ATRV_SUPPORTED, True))
 
     active_standard_keys = {slugify(name) for name in profile.standard_pids}
     active_custom_ids = {pid.id for pid in profile.custom_pids}
@@ -84,8 +117,9 @@ async def async_setup_entry(
     ent_reg = er.async_get(hass)
     existing_entries = er.async_entries_for_config_entry(ent_reg, entry.entry_id)
 
-    prefix_std = f"{entry.unique_id}-std-"
-    prefix_custom = f"{entry.unique_id}-custom-"
+    prefix_std = f"{uid_prefix}-std-"
+    prefix_custom = f"{uid_prefix}-custom-"
+    voltage_uid = f"{uid_prefix}-battery-voltage"
 
     for reg_entry in existing_entries:
         if reg_entry.domain != "sensor":
@@ -103,9 +137,15 @@ async def async_setup_entry(
             if pid_id not in active_custom_ids:
                 _LOGGER.info("Removing orphaned custom sensor: %s", reg_entry.entity_id)
                 ent_reg.async_remove(reg_entry.entity_id)
+        elif uid == voltage_uid and not atrv_supported:
+            _LOGGER.info(
+                "Removing unsupported battery voltage sensor: %s", reg_entry.entity_id
+            )
+            ent_reg.async_remove(reg_entry.entity_id)
 
     entities: list[SensorEntity] = []
 
+    seen_std: set[str] = set()
     for name in profile.standard_pids:
         command = get_standard_command(name)
         if command is None:
@@ -113,121 +153,200 @@ async def async_setup_entry(
                 "Standard PID %s not in obdii registry - skipping entity", name
             )
             continue
-        entities.append(Elm327ObdiiStandardSensor(coordinator, entry, name, command))
+        std_key = slugify(command.name)
+        if std_key in seen_std:
+            continue
+        seen_std.add(std_key)
+        entities.append(Elm327ObdiiStandardSensor(coordinator, name, command))
 
-    entities.extend(
-        Elm327ObdiiCustomSensor(coordinator, entry, pid) for pid in profile.custom_pids
-    )
+    seen_custom: set[str] = set()
+    for pid in profile.custom_pids:
+        if pid.id in seen_custom:
+            continue
+        seen_custom.add(pid.id)
+        entities.append(Elm327ObdiiCustomSensor(coordinator, pid))
 
-    entities.append(Elm327ObdiiStateSensor(coordinator, entry))
-    entities.append(Elm327ObdiiVoltageSensor(coordinator, entry))
+    entities.append(Elm327ObdiiStateSensor(coordinator))
+    if atrv_supported:
+        entities.append(Elm327ObdiiVoltageSensor(coordinator))
 
     async_add_entities(entities)
 
 
-class Elm327ObdiiStandardSensor(Elm327ObdiiEntity, SensorEntity):
+class _Elm327RestoredSensor(Elm327ObdiiEntity, RestoreSensor):
+    """Base for OBD-II sensors that restore their last value across restarts."""
+
+    def __init__(self, coordinator: Elm327ObdiiCoordinator) -> None:
+        """Initialize restoration state."""
+        super().__init__(coordinator)
+        self._restored_value: StateType = None
+
+    def _accept_restored_value(self, value: Any) -> StateType:
+        """Validate a restored value against this entity's current metadata."""
+        if value is None or isinstance(value, bool):
+            return None
+        if self.device_class is SensorDeviceClass.ENUM:
+            if not isinstance(value, str):
+                return None
+            if self.options and value not in self.options:
+                return None
+            return value
+        expects_numeric = (
+            self.device_class is not None
+            or self.state_class is not None
+            or self.native_unit_of_measurement is not None
+        )
+        if expects_numeric:
+            try:
+                num = float(value)
+            except TypeError, ValueError:
+                return None
+            return num if math.isfinite(num) else None
+        if isinstance(value, (int, float)):
+            return value if math.isfinite(value) else None
+        if isinstance(value, str):
+            return value
+        return None
+
+    @override
+    async def async_added_to_hass(self) -> None:
+        """Restore last known sensor state when Home Assistant starts."""
+        await super().async_added_to_hass()
+        if (last_data := await self.async_get_last_sensor_data()) is not None:
+            self._restored_value = self._accept_restored_value(last_data.native_value)
+
+
+class Elm327ObdiiStandardSensor(_Elm327RestoredSensor):
     """Sensor for a standard Mode 01 PID."""
 
     def __init__(
         self,
         coordinator: Elm327ObdiiCoordinator,
-        config_entry: Elm327ObdiiConfigEntry,
         command_name: str,
         command: Any,
     ) -> None:
         """Initialize the standard sensor."""
-        super().__init__(coordinator, config_entry)
+        super().__init__(coordinator)
+        uid_prefix = (
+            coordinator.config_entry.unique_id or coordinator.config_entry.entry_id
+        )
         self._command_name = command_name
         self._command = command
         self._attr_name = " ".join(command.name.replace("_", " ").split()).title()
-        self._attr_unique_id = f"{config_entry.unique_id}-std-{slugify(command.name)}"
+        self._attr_unique_id = f"{uid_prefix}-std-{slugify(command.name)}"
 
         units = get_list_of_units(command)
-        self._attr_native_unit_of_measurement = units[0] if units else None
-
-        dc_name = propose_device_class(command)
-        self._attr_device_class = _DEVICE_CLASS_MAP.get(dc_name) if dc_name else None
-
-        # Only set a custom icon when no device_class is available -
-        # HA auto-applies the correct icon based on device_class.
-        if self._attr_device_class is None:
+        if _is_multi_value_command(command, units):
+            # Multi-value Mode 01 PIDs are formatted as comma-separated strings;
+            # HA forbids numeric unit/device_class/state_class on string states.
+            self._attr_native_unit_of_measurement = None
+            self._attr_device_class = None
+            self._attr_state_class = None
             self._attr_icon = propose_icon(command) or "mdi:car"
+        else:
+            unit = units[0] if units else None
+            self._attr_native_unit_of_measurement = unit
 
-        sc_name = propose_state_class(command)
-        self._attr_state_class = _STATE_CLASS_MAP.get(sc_name) if sc_name else None
+            dc = try_parse_enum(SensorDeviceClass, propose_device_class(command))
+            sc = try_parse_enum(SensorStateClass, propose_state_class(command))
+            dc, sc = _validated_sensor_classes(dc, sc, unit)
+
+            self._attr_device_class = dc
+            self._attr_state_class = sc
+
+            # Only set a custom icon when no device_class is available -
+            # HA auto-applies the correct icon based on device_class.
+            if self._attr_device_class is None:
+                self._attr_icon = propose_icon(command) or "mdi:car"
 
     @property
     @override
     def native_value(self) -> StateType:
-        """Return the coordinator's stored value, formatting lists for display."""
-        data: dict[str, Any] | None = self.coordinator.data
-        if data is None:
-            return None
-        value = data.get(self._command_name)
-        return format_sensor_value(value)
+        """Return the coordinator's stored value, or the restored value."""
+        data = self.coordinator.data_or_none
+        if data is not None and (raw_value := data.get(self._command_name)) is not None:
+            formatted = format_sensor_value(raw_value)
+            if (
+                isinstance(formatted, str)
+                and self.device_class not in NON_NUMERIC_DEVICE_CLASSES
+                and (
+                    self.device_class is not None
+                    or self.state_class is not None
+                    or self.native_unit_of_measurement is not None
+                )
+            ):
+                try:
+                    num = float(formatted)
+                except ValueError:
+                    return None
+                return num if math.isfinite(num) else None
+            return formatted
+        return self._restored_value
 
 
-class Elm327ObdiiCustomSensor(Elm327ObdiiEntity, SensorEntity):
+class Elm327ObdiiCustomSensor(_Elm327RestoredSensor):
     """Sensor for a custom PID."""
 
     def __init__(
         self,
         coordinator: Elm327ObdiiCoordinator,
-        config_entry: Elm327ObdiiConfigEntry,
         pid: CustomPid,
     ) -> None:
         """Initialize the custom sensor."""
-        super().__init__(coordinator, config_entry)
+        super().__init__(coordinator)
+        uid_prefix = (
+            coordinator.config_entry.unique_id or coordinator.config_entry.entry_id
+        )
         self._pid = pid
         self._attr_name = pid.name
-        self._attr_unique_id = f"{config_entry.unique_id}-custom-{pid.id}"
+        self._attr_unique_id = f"{uid_prefix}-custom-{pid.id}"
 
         # Enumeration sensors (fmt.map) return strings, not numbers.
         is_enum = bool(pid.fmt.get("map")) if pid.fmt else False
+        self._is_enum = is_enum
 
-        unit = pid.unit
+        raw_unit = pid.unit.strip() if isinstance(pid.unit, str) else ""
+        unit: str | None = (
+            None if (not raw_unit or raw_unit.lower() == "none") else raw_unit
+        )
+
         if is_enum:
             self._attr_native_unit_of_measurement = None
-        else:
-            self._attr_native_unit_of_measurement = (
-                None if unit in (None, "none", "None") else unit
-            )
-
-        if is_enum:
-            # Enumerations: set ENUM device class, no state_class, set options.
             self._attr_device_class = SensorDeviceClass.ENUM
             self._attr_state_class = None
             if pid.fmt and isinstance(pid.fmt.get("map"), dict):
-                self._attr_options = sorted(pid.fmt["map"].values(), key=lambda x: x)
+                self._attr_options = sorted(
+                    {str(val) for val in pid.fmt["map"].values()}
+                )
         else:
             dc_name = pid.device_class
-            if dc_name == "battery" and self._attr_native_unit_of_measurement in (
-                "V",
-                "v",
-                "Volts",
-                "volts",
-            ):
-                self._attr_device_class = SensorDeviceClass.VOLTAGE
-            else:
-                self._attr_device_class = (
-                    _DEVICE_CLASS_MAP.get(dc_name or "") if dc_name else None
-                )
-
-            sc_name = pid.state_class
-            self._attr_state_class = _STATE_CLASS_MAP.get(sc_name) if sc_name else None
-            if self._attr_state_class is None and "ODOMETER" in pid.name.upper():
-                self._attr_state_class = SensorStateClass.TOTAL_INCREASING
             if (
-                self._attr_device_class
-                in (SensorDeviceClass.ENERGY, SensorDeviceClass.GAS)
-                and self._attr_state_class == SensorStateClass.MEASUREMENT
+                dc_name == "battery"
+                and unit is not None
+                and unit.lower() in _VOLTAGE_UNIT_ALIASES
             ):
-                self._attr_state_class = None
+                dc: SensorDeviceClass | None = SensorDeviceClass.VOLTAGE
+                unit = UnitOfElectricPotential.VOLT
+            else:
+                dc = try_parse_enum(SensorDeviceClass, dc_name)
+
+            if dc in NON_NUMERIC_DEVICE_CLASSES:
+                dc = None
+
+            sc = try_parse_enum(SensorStateClass, pid.state_class)
+            if sc is None and "ODOMETER" in pid.name.upper():
+                sc = SensorStateClass.TOTAL_INCREASING
+
+            dc, sc = _validated_sensor_classes(dc, sc, unit)
+
+            self._attr_native_unit_of_measurement = unit
+            self._attr_device_class = dc
+            self._attr_state_class = sc
 
         extra_attrs: dict[str, float] = {}
-        if pid.min_value is not None:
+        if pid.min_value is not None and _is_finite_number(pid.min_value):
             extra_attrs["min_value"] = pid.min_value
-        if pid.max_value is not None:
+        if pid.max_value is not None and _is_finite_number(pid.max_value):
             extra_attrs["max_value"] = pid.max_value
         if extra_attrs:
             self._attr_extra_state_attributes = extra_attrs
@@ -235,20 +354,25 @@ class Elm327ObdiiCustomSensor(Elm327ObdiiEntity, SensorEntity):
     @property
     @override
     def native_value(self) -> StateType:
-        """Return the value computed by the fmt evaluator."""
-        data: dict[str, Any] | None = self.coordinator.data
-        if data is None:
-            return None
-        value = data.get(self._pid.id)
-        if value is None:
-            return None
-        # Enumeration sensors return strings directly.
-        if isinstance(value, str):
+        """Return the value computed by the fmt evaluator, or the restored value."""
+        data = self.coordinator.data_or_none
+        if data is None or (value := data.get(self._pid.id)) is None:
+            return self._restored_value
+
+        if self._is_enum:
+            if not isinstance(value, str):
+                return None
+            if self.options and value not in self.options:
+                return None
             return value
-        try:
-            return float(value)
-        except (TypeError, ValueError):
+
+        if isinstance(value, bool):
             return None
+        try:
+            num = float(value)
+        except TypeError, ValueError:
+            return None
+        return num if math.isfinite(num) else None
 
 
 class Elm327ObdiiStateSensor(Elm327ObdiiEntity, SensorEntity):
@@ -260,14 +384,13 @@ class Elm327ObdiiStateSensor(Elm327ObdiiEntity, SensorEntity):
     _attr_translation_key = "adapter_state"
     _attr_icon = "mdi:car-connected"
 
-    def __init__(
-        self,
-        coordinator: Elm327ObdiiCoordinator,
-        config_entry: Elm327ObdiiConfigEntry,
-    ) -> None:
+    def __init__(self, coordinator: Elm327ObdiiCoordinator) -> None:
         """Initialize the state sensor."""
-        super().__init__(coordinator, config_entry)
-        self._attr_unique_id = f"{config_entry.unique_id}-adapter-state"
+        super().__init__(coordinator)
+        uid_prefix = (
+            coordinator.config_entry.unique_id or coordinator.config_entry.entry_id
+        )
+        self._attr_unique_id = f"{uid_prefix}-adapter-state"
 
     @property
     @override
@@ -287,14 +410,13 @@ class Elm327ObdiiVoltageSensor(Elm327ObdiiEntity, SensorEntity):
     _attr_translation_key = "battery_voltage"
     _attr_icon = "mdi:car-battery"
 
-    def __init__(
-        self,
-        coordinator: Elm327ObdiiCoordinator,
-        config_entry: Elm327ObdiiConfigEntry,
-    ) -> None:
+    def __init__(self, coordinator: Elm327ObdiiCoordinator) -> None:
         """Initialize the voltage sensor."""
-        super().__init__(coordinator, config_entry)
-        self._attr_unique_id = f"{config_entry.unique_id}-battery-voltage"
+        super().__init__(coordinator)
+        uid_prefix = (
+            coordinator.config_entry.unique_id or coordinator.config_entry.entry_id
+        )
+        self._attr_unique_id = f"{uid_prefix}-battery-voltage"
 
     @property
     @override

@@ -3,7 +3,7 @@ rules:
   action-setup:
     status: exempt
     comment: |
-      No custom actions
+      No custom actions.
   appropriate-polling: done
   brands: done
   common-modules: done
@@ -13,7 +13,7 @@ rules:
   docs-actions:
     status: exempt
     comment: |
-      No custom actions
+      No custom actions.
   docs-conditions:
     status: exempt
     comment: This integration does not have any conditions.
@@ -35,14 +35,16 @@ rules:
   action-exceptions:
     status: exempt
     comment: |
-      No custom actions
+      No custom actions.
   config-entry-unloading: done
   docs-configuration-parameters: done
   docs-installation-parameters: done
   entity-unavailable:
     status: exempt
     comment: |
-      Entities retain last known value when out of range.
+      Measurement entities restore and retain their last known value when the
+      vehicle is parked or out of range; Battery Voltage becomes unavailable
+      when no voltage reading is present.
   integration-owner: done
   log-when-unavailable: done
   parallel-updates: done
@@ -72,27 +74,38 @@ rules:
       Only one device per config entry.
   entity-category: done
   entity-device-class: done
-  entity-disabled-by-default: done
-  entity-translations: done
+  entity-disabled-by-default:
+    status: exempt
+    comment: |
+      Standard and custom PIDs are explicitly chosen by the user during setup
+      and options; both diagnostic sensors are essential for monitoring the
+      battery protection state machine.
+  entity-translations:
+    status: todo
+    comment: |
+      Diagnostic sensors (adapter_state, battery_voltage) use translation keys;
+      standard Mode 01 PIDs use dynamic names from py-obdii and custom PIDs use
+      user-defined or imported names.
   exception-translations: done
   icon-translations:
     status: exempt
     comment: |
-      Icons are set via _attr_icon at runtime.
-  reconfiguration-flow: todo
+      Standard PID icons are selected dynamically at runtime via propose_icon.
+  reconfiguration-flow: done
   repair-issues:
     status: exempt
     comment: |
-      No repairs/issues.
+      No repair issues.
   stale-devices:
     status: exempt
     comment: |
-      Device type integration.
+      Device type integration with a single adapter per entry.
 
   # Platinum
-  async-dependency: todo
-  inject-websession:
-    status: exempt
+  async-dependency:
+    status: todo
     comment: |
-      BLE integration, not HTTP.
+      elm327-obdii exposes synchronous Poller and probe_adapter methods run in
+      the executor pool.
+  inject-websession: done
   strict-typing: done

@@ -1,17 +1,12 @@
 """Common parent class for ELM327 OBD-II BLE entities."""
 
-from __future__ import annotations
-
-from typing import TYPE_CHECKING, override
+from typing import override
 
 from homeassistant.helpers import device_registry as dr
 from homeassistant.helpers.device_registry import DeviceInfo, format_mac
 from homeassistant.helpers.update_coordinator import CoordinatorEntity
 
 from .coordinator import Elm327ObdiiCoordinator
-
-if TYPE_CHECKING:
-    from . import Elm327ObdiiConfigEntry
 
 
 class Elm327ObdiiEntity(CoordinatorEntity[Elm327ObdiiCoordinator]):
@@ -24,21 +19,13 @@ class Elm327ObdiiEntity(CoordinatorEntity[Elm327ObdiiCoordinator]):
 
     _attr_has_entity_name = True
 
-    def __init__(
-        self,
-        coordinator: Elm327ObdiiCoordinator,
-        config_entry: Elm327ObdiiConfigEntry,
-    ) -> None:
+    def __init__(self, coordinator: Elm327ObdiiCoordinator) -> None:
         """Initialize the base entity."""
         super().__init__(coordinator)
-        self.config_entry = config_entry
         address = format_mac(coordinator.address)
         self._attr_device_info = DeviceInfo(
-            connections={
-                (dr.CONNECTION_BLUETOOTH, address),
-                (dr.CONNECTION_NETWORK_MAC, address),
-            },
-            name=config_entry.title,
+            connections={(dr.CONNECTION_BLUETOOTH, address)},
+            name=coordinator.config_entry.title,
             manufacturer="ELM327",
             model="OBD-II BLE Adapter",
         )

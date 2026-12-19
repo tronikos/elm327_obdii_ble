@@ -1,20 +1,23 @@
 {
   "config": {
     "abort": {
+      "already_configured": "Device is already configured",
+      "already_in_progress": "Configuration flow is already in progress",
       "device_not_found": "The BLE device could not be found. It may have gone out of range or been powered off.",
       "no_characteristics_found": "Could not discover any Bluetooth characteristics on this device. Verify it is an OBD-II adapter.",
-      "no_devices_found": "No unconfigured ELM327 BLE devices found. Ensure your adapter is powered and in range."
+      "no_devices_found": "No unconfigured ELM327 BLE devices found. Ensure your adapter is powered and in range.",
+      "reconfigure_successful": "Reconfiguration was successful"
     },
     "error": {
+      "cannot_connect": "Failed to connect to the ELM327 adapter with the selected characteristics. Verify the RX and TX UUIDs and try again.",
       "device_not_found": "The BLE device could not be found. It may be out of range or powered off.",
-      "invalid_formula": "The formula could not be parsed. Use a simple expression like B(4)/2.55, B(4,5)/4, S(3), or BIT(2,0), or fill in the structured fields (bix, len, mul, div, add) below.",
-      "invalid_hex": "Mode and query must be hexadecimal digits only (e.g. mode '22', query '028C1').",
       "obdb_fetch_failed": "Could not fetch vehicle profiles from OBDb. Check your network connection and try again.",
       "wican_fetch_failed": "Could not fetch vehicle profiles from the WiCAN repository. Check your network connection and try again."
     },
     "step": {
       "bluetooth_confirm": {
-        "description": "Discovered ELM327 OBD-II BLE adapter: {name}. Click Submit to probe the adapter and continue setup."
+        "description": "Discovered ELM327 OBD-II BLE adapter: {name}. Continue to probe the adapter and set up your vehicle profile.",
+        "title": "Confirm ELM327 BLE Device"
       },
       "connection": {
         "data": {
@@ -68,6 +71,16 @@
         "description": "Select your vehicle's model year to filter signals that only apply to certain years. Choose 'All years' if you're unsure or want all signals.\n\nVehicle: {vehicle}",
         "title": "Import from OBDb — Select Year"
       },
+      "reconfigure": {
+        "data": {
+          "address": "Bluetooth Address"
+        },
+        "data_description": {
+          "address": "Keep the current adapter to re-probe its connection or re-import a vehicle profile, or select a replacement BLE adapter."
+        },
+        "description": "Select the ELM327 Bluetooth device to use for this integration. The adapter must be powered and in range so its connection can be verified.",
+        "title": "Reconfigure ELM327 BLE Device"
+      },
       "standard_pids": {
         "data": {
           "standard_pids": "Standard OBD-II PIDs"
@@ -83,7 +96,7 @@
           "address": "Bluetooth Address"
         },
         "data_description": {
-          "address": "The Bluetooth MAC address of your ELM327 adapter. Select from discovered devices or enter manually."
+          "address": "Select your ELM327 adapter from the list of discovered connectable Bluetooth devices."
         },
         "description": "Select your ELM327 Bluetooth device from the discovered list below.",
         "title": "Select ELM327 BLE Device"
@@ -95,7 +108,7 @@
         "data_description": {
           "profile": "Choose 'None' for standard OBD-II PIDs only, or import a vehicle-specific profile from OBDb or WiCAN."
         },
-        "description": "Choose a profile source: 'None / Standard OBD-II Only' for standard Mode 01 PIDs, 'Import from OBDb community' for the OBDb database (github.com/OBDb, 800+ vehicles), or 'Import from WiCAN repository' for the meatpiHQ/wican-fw profiles. You can add custom PIDs later via Options.",
+        "description": "Choose a profile source: 'None / Standard OBD-II Only' for standard Mode 01 PIDs, 'Import from OBDb community' for the OBDb database (github.com/OBDb, 800+ vehicles), or 'Import from WiCAN repository' for the meatpiHQ/wican-fw profiles. You can add or edit custom PIDs later via Options.",
         "title": "Select Vehicle Profile"
       },
       "wican": {
@@ -146,7 +159,10 @@
   "options": {
     "error": {
       "invalid_formula": "The formula could not be parsed. Use a simple expression like B(4)/2.55, B(4,5)/4, S(3), or BIT(2,0), or fill in the structured fields (bix, len, mul, div, add) below.",
-      "invalid_hex": "Mode, query, CAN header, and CAN filter must be hexadecimal digits only (e.g. mode '22', query '028C1', header '7E5', filter '7ED'). Leave header/filter blank if not needed.",
+      "invalid_hex": "Mode (2 hex digits), query, CAN header (3-8 hex digits), and CAN filter (3-8 hex digits) must be hexadecimal digits only (e.g. mode '22', query '028C1', header '7E5', filter '7ED'). Leave header/filter blank if not needed.",
+      "invalid_init_extra": "Extra AT commands cannot contain line breaks or disable headers/spaces (ATH0, ATS0).",
+      "invalid_map": "Enumeration map lines must use 'integer=label' format (one per line, e.g. 0=Off).",
+      "invalid_name": "Display name must not be empty.",
       "voltage_thresholds_invalid": "Ignition on threshold must be higher than the off threshold."
     },
     "step": {
@@ -179,9 +195,9 @@
           "mode": "OBD-II mode byte: 01 for standard PIDs, 22 for enhanced/manufacturer PIDs.",
           "pid_name": "The display name for this sensor in Home Assistant.",
           "query": "The PID/DID hex payload sent after the mode byte.",
-          "remove": "Check this box to delete this custom PID. Takes effect when you submit the form."
+          "remove": "Check this box to delete this custom PID. Takes effect when you apply changes."
         },
-        "description": "**{action}: {pid_name}**\n\nEnter a formula shorthand (e.g. `B(4)/2.55`, `B(4,5)/4`, `S(3)`, `BIT(2,0)`) or leave it empty and use the structured fields in the section below instead.\n\n**Shorthand notation:**\n• `B(n)` — unsigned byte at index n\n• `B(n, m)` — big-endian unsigned word, bytes n..m\n• `S(n)` / `S(n, m)` — signed equivalents\n• `BIT(b, n)` — single bit n of byte b\n• Optional `/const` or `*const` suffix\n\nWhen you submit, you will return to the custom PIDs list. Changes are saved when you pick **< Back to menu**.",
+        "description": "**{action}: {pid_name}**\n\nEnter a formula shorthand (e.g. `B(4)/2.55`, `B(4,5)/4`, `S(3)`, `BIT(2,0)`) or leave it empty and use the structured fields in the section below instead.\n\n**Shorthand notation:**\n• `B(n)` — unsigned byte at index n\n• `B(n, m)` — big-endian unsigned word, bytes n..m\n• `S(n)` / `S(n, m)` — signed equivalents\n• `BIT(b, n)` — single bit n of byte b\n• Optional `/const` or `*const` suffix\n\nWhen you submit, you will return to the custom PIDs list. Pick **Apply changes and close** there to save your edits, or **< Back to menu** to discard them.",
         "sections": {
           "addressing": {
             "data": {
@@ -269,9 +285,9 @@
           "standard_pids": "Standard OBD-II PIDs"
         },
         "data_description": {
-          "standard_pids": "Select which standard Mode 01 PIDs to poll. Only PIDs your ECU reports as supported are shown."
+          "standard_pids": "Select which standard Mode 01 PIDs to poll. Filtered to ECU-supported PIDs when reachable, or all known PIDs otherwise."
         },
-        "description": "Select which standard OBD-II parameters this integration should poll from your car. The list is filtered to PIDs your vehicle's ECU reports as supported; if the ECU couldn't be scanned, all known PIDs are shown.\n\nIf the ECU could not be scanned (the vehicle may be off), all known standard PIDs are shown — deselect any that aren't supported by your vehicle.",
+        "description": "Select which standard OBD-II parameters this integration should poll from your car. When the vehicle is reachable, the list is filtered to PIDs your ECU reports as supported (plus any currently enabled PIDs). If the ECU cannot be scanned (the vehicle may be off), all known standard PIDs are shown.",
         "title": "Select Standard PIDs"
       }
     }

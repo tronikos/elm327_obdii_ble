@@ -1,0 +1,2 @@
+*.md
+custom_components/elm327_obdii_ble/translations/*.json

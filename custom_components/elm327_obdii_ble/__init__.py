@@ -3,6 +3,7 @@
 from typing import Final
 
 from bluetooth_data_tools import monotonic_time_coarse
+from elm327_obdii import PollingState
 
 from homeassistant.components import bluetooth
 from homeassistant.components.bluetooth import (
@@ -10,15 +11,14 @@ from homeassistant.components.bluetooth import (
     BluetoothReachabilityIntent,
     BluetoothScanningMode,
 )
-from homeassistant.config_entries import ConfigEntry
 from homeassistant.const import CONF_ADDRESS
 from homeassistant.core import HomeAssistant, callback
 from homeassistant.exceptions import ConfigEntryNotReady
 
 from .const import DEBOUNCE_COOLDOWN, DOMAIN, PLATFORMS
-from .coordinator import Elm327ObdiiCoordinator
+from .coordinator import Elm327ObdiiConfigEntry, Elm327ObdiiCoordinator
 
-type Elm327ObdiiConfigEntry = ConfigEntry[Elm327ObdiiCoordinator]
+__all__ = ["Elm327ObdiiConfigEntry", "async_setup_entry", "async_unload_entry"]
 
 
 async def async_setup_entry(hass: HomeAssistant, entry: Elm327ObdiiConfigEntry) -> bool:
@@ -47,9 +47,11 @@ async def async_setup_entry(hass: HomeAssistant, entry: Elm327ObdiiConfigEntry) 
         service_info: bluetooth.BluetoothServiceInfoBleak,
         change: BluetoothChange,
     ) -> None:
-        """Trigger an immediate refresh when the adapter advertises."""
+        """Trigger an immediate refresh when an out-of-range adapter advertises."""
+        if coordinator.polling_state != PollingState.OUT_OF_RANGE:
+            return
         now = monotonic_time_coarse()
-        if (now - coordinator.last_rediscovery_attempt) > DEBOUNCE_COOLDOWN:
+        if (now - coordinator.last_rediscovery_attempt) >= DEBOUNCE_COOLDOWN:
             coordinator.last_rediscovery_attempt = now
             entry.async_create_background_task(
                 hass,
@@ -57,24 +59,14 @@ async def async_setup_entry(hass: HomeAssistant, entry: Elm327ObdiiConfigEntry) 
                 "elm327_obdii_ble_rediscovery_refresh",
             )
 
-    coordinator.last_rediscovery_attempt = 0.0
-
-    entry.async_on_unload(
+    coordinator.register_bluetooth_unsub(
         bluetooth.async_register_callback(
             hass,
             _async_device_found,
-            {"address": entry.data[CONF_ADDRESS]},
+            {"address": address},
             BluetoothScanningMode.ACTIVE,
         )
     )
-
-    async def update_options_listener(
-        hass: HomeAssistant, entry: Elm327ObdiiConfigEntry
-    ) -> None:
-        """Reload the config entry when options change."""
-        await hass.config_entries.async_reload(entry.entry_id)
-
-    entry.async_on_unload(entry.add_update_listener(update_options_listener))
 
     return True
 
@@ -85,6 +77,5 @@ async def async_unload_entry(
     """Handle removal of a config entry."""
     unloaded: Final = await hass.config_entries.async_unload_platforms(entry, PLATFORMS)
     if unloaded:
-        coordinator = entry.runtime_data
-        await hass.async_add_executor_job(coordinator.disconnect)
+        await entry.runtime_data.async_shutdown()
     return unloaded

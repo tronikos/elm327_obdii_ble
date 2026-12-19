@@ -1,124 +1,87 @@
 # ELM327 OBD-II BLE
 
-[![hacs](https://img.shields.io/badge/HACS-Custom-41BDF5.svg)](https://github.com/hacs/integration)
+A Home Assistant custom integration for reading vehicle diagnostic data from Bluetooth Low Energy (BLE) ELM327 OBD-II adapters.
 
-A Home Assistant custom integration that reads vehicle diagnostic data from
-ELM327 Bluetooth Low Energy (BLE) OBD-II adapters.
+It exposes standard SAE J1979 Mode 01 parameters (engine speed, vehicle speed, coolant temperature, fuel level, ambient air temperature, and more) alongside vehicle-specific custom parameters (EV battery state of charge, high-voltage pack voltage and current, odometer, and manufacturer diagnostics) imported from the [OBDb](https://github.com/OBDb) community database or [WiCAN](https://github.com/meatpiHQ/wican-fw) profiles.
 
-It exposes standard SAE J1979 Mode 01 parameters (engine speed, vehicle speed,
-coolant temperature, fuel level, ...) and vehicle-specific custom parameters
-(battery state of charge, pack voltage, odometer, ...) for electric and hybrid
-vehicles.
+Built on the standalone [`elm327-obdii`](https://pypi.org/project/elm327-obdii/) Python library, with a built-in voltage-gated polling state machine to protect your vehicle's 12V auxiliary battery.
 
-The integration is built on top of the standalone
-[`elm327-obdii`](https://pypi.org/project/elm327-obdii/) Python library and
-fetches vehicle profile data from the
-[OBDb](https://github.com/OBDb) community database and the
-[WiCAN](https://github.com/meatpiHQ/wican-fw) profile repository at runtime.
-
----
+<!-- ha-marketplace:exclude-start -->
+[![Open your Home Assistant instance and open a repository in the Marketplace.](https://my.home-assistant.io/badges/marketplace_repository.svg)](https://my.home-assistant.io/redirect/marketplace_repository/?owner=tronikos&repository=elm327_obdii_ble&category=integration)
+<!-- ha-marketplace:exclude-end -->
 
 ## Table of contents
 
 - [How you can use this integration](#how-you-can-use-this-integration)
 - [Prerequisites](#prerequisites)
+<!-- ha-marketplace:exclude-start -->
 - [Installation](#installation)
-  - [Install via HACS (recommended)](#install-via-hacs-recommended)
-  - [Manual installation](#manual-installation)
+<!-- ha-marketplace:exclude-end -->
 - [Configuration](#configuration)
-  - [Installation parameters](#installation-parameters)
-  - [Configuration options](#configuration-options)
 - [Sensors](#sensors)
-  - [Standard OBD-II sensors](#standard-obd-ii-sensors)
-  - [Custom sensors](#custom-sensors)
-  - [Diagnostic sensors](#diagnostic-sensors)
-- [Data updates](#data-updates)
+- [Data updates and battery protection](#data-updates-and-battery-protection)
 - [Known limitations](#known-limitations)
 - [Troubleshooting](#troubleshooting)
 - [Examples](#examples)
 - [Removing the integration](#removing-the-integration)
 - [License](#license)
 
----
-
 ## How you can use this integration
 
-- Monitor your vehicle's fuel level and get low-fuel alerts
-- Track battery health and state of charge for electric vehicles
-- Log engine temperature for maintenance scheduling
-- Monitor 12V battery voltage to detect parasitic drain
-- Track daily commute distance via the odometer
+- Monitor your vehicle's fuel level or EV battery state of charge and trigger low-level alerts
+- Track high-voltage pack voltage, current, and temperature on electric and hybrid vehicles
+- Monitor 12V auxiliary battery voltage while parked to detect parasitic drain
+- Log odometer readings and engine temperatures for maintenance schedules
 
 ## Prerequisites
 
-- A working [Bluetooth](https://www.home-assistant.io/integrations/bluetooth)
-  setup on the device running Home Assistant
-- An ELM327 BLE OBD-II adapter (commonly sold as "ELM327 OBD2 Bluetooth"
-  adapters)
-- A vehicle with an OBD-II port (standard on all vehicles sold since 1996 in
-  the US, 2001 in the EU)
+- Home Assistant **2026.11.0** or newer
+- A working [Bluetooth](https://www.home-assistant.io/integrations/bluetooth) setup (local adapter or ESPHome Bluetooth Proxy) within range of your parked vehicle
+- A Bluetooth Low Energy (BLE) ELM327 OBD-II adapter plugged into your vehicle's OBD-II port
 
 ### Supported adapters
 
-The integration auto-discovers BLE devices advertising with local names
-starting with `OBD` or `ELM327`. Most ELM327 BLE adapters on the market use
-one of these names.
+The integration auto-discovers connectable BLE adapters advertising local names starting with `OBD` or `ELM327`, and supports manually selecting any discovered connectable BLE device during setup.
 
 **Not supported:**
 
 - USB-only ELM327 adapters
-- WiFi ELM327 adapters
-- Classic Bluetooth (SPP) ELM327 adapters (this integration is BLE-only)
+- Wi-Fi ELM327 adapters
+- Classic Bluetooth (SPP / RFCOMM) ELM327 adapters (this integration is BLE-only)
 
 ### Vehicle profiles
 
-The integration supports three profile sources:
+During setup (or later via **Reconfigure**), you can choose one of three profile sources:
 
-1. **None / Standard OBD-II Only** — uses standard SAE J1979 Mode 01 PIDs that
-   every OBD-II-compliant vehicle supports. Preselected with fuel level as the
-   default.
+1. **None / Standard OBD-II Only** — polls standard SAE J1979 Mode 01 PIDs supported by any OBD-II-compliant vehicle (`Fuel Level` is preselected by default).
+2. **Import from OBDb community** — fetches vehicle definitions directly from the [OBDb](https://github.com/OBDb) GitHub organization (800+ vehicle models, covering EVs, hybrids, and ICE vehicles) with optional model-year filtering.
+3. **Import from WiCAN repository** — fetches vehicle profiles from [meatpiHQ/wican-fw](https://github.com/meatpiHQ/wican-fw). Standard Mode 01 PIDs in a WiCAN profile are automatically promoted to standard sensors.
 
-2. **Import from OBDb community** — fetches from
-   [OBDb](https://github.com/OBDb), a community-maintained database
-   of 800+ vehicle models. Covers EVs (VW e-Golf, Hyundai Ioniq 5,
-   Kia EV6, ...) and ICE vehicles.
+You can also add, edit, or delete custom PIDs at any time via **Configure**.
 
-3. **Import from WiCAN repository** — fetches from the
-   [meatpiHQ/wican-fw](https://github.com/meatpiHQ/wican-fw) repository, which
-   has 77 vehicle profiles. Mode 01 PIDs in the WiCAN profile are automatically
-   promoted to standard sensors.
-
-You can also manually add custom PIDs via the integration options after setup.
-
+<!-- ha-marketplace:exclude-start -->
 ## Installation
 
-This custom integration depends on the
-[`elm327-obdii`](https://pypi.org/project/elm327-obdii/) Python package, which Home Assistant installs automatically from PyPI the
-first time the integration loads. You do **not** need to install it manually.
+This integration depends on the [`elm327-obdii`](https://pypi.org/project/elm327-obdii/) Python package, which Home Assistant installs automatically from PyPI when the integration loads.
 
-### Install via HACS (recommended)
+### Install via Home Assistant Marketplace (recommended)
 
-1. Make sure [HACS](https://hacs.xyz) is installed in your Home Assistant
-   instance.
-2. Add this repository as a custom repository in HACS:
-   - Open HACS → **Integrations** → ⋮ → **Custom repositories**
-   - Repository URL: `https://github.com/tronikos/elm327_obdii_ble`
-   - Category: **Integration**
-   - Click **Add**
-3. Click **Install** on the "ELM327 OBD-II BLE" card.
-4. Restart Home Assistant.
-5. Continue with [Configuration](#configuration) below.
+1. Click the **Open integration on My Home Assistant** button above, or in Home Assistant go to **Settings** → **Marketplace**.
+2. If the integration is not yet listed in the default catalog, open **Add from link** in the upper-right corner, enter `https://github.com/tronikos/elm327_obdii_ble`, and select **Add** (connecting your GitHub account in Marketplace is required for custom links).
+3. Open **ELM327 OBD-II BLE** and select **Install**.
+4. Home Assistant loads the integration immediately and prompts you to configure it (no restart is required on initial installation).
 
 ### Manual installation
 
-1. Download the latest release ZIP from the
-   [releases page](https://github.com/tronikos/elm327_obdii_ble/releases).
-2. Unzip it and copy the `elm327_obdii_ble` folder into your Home
-   Assistant `custom_components` directory, so that you end up with:
+1. Download `elm327_obdii_ble.zip` from the [releases page](https://github.com/tronikos/elm327_obdii_ble/releases).
+2. Create `/config/custom_components/elm327_obdii_ble/` and extract the ZIP contents directly into that directory so you end up with:
 
-   ```
+   ```text
    /config/custom_components/elm327_obdii_ble/
        __init__.py
+       brand/
+           icon.png
+           icon@2x.png
        config_flow.py
        const.py
        coordinator.py
@@ -133,203 +96,111 @@ first time the integration loads. You do **not** need to install it manually.
    ```
 
 3. Restart Home Assistant.
-4. Continue with [Configuration](#configuration) below.
+<!-- ha-marketplace:exclude-end -->
 
 ## Configuration
 
-This integration is configured via the UI:
+[![Open your Home Assistant instance and start setting up a new integration.](https://my.home-assistant.io/badges/config_flow_start.svg)](https://my.home-assistant.io/redirect/config_flow_start/?domain=elm327_obdii_ble)
 
-1. In Home Assistant, go to **Settings** → **Devices & services**.
-2. Click **Add integration**.
-3. Search for "ELM327 OBD-II BLE".
-4. If your adapter was discovered via Bluetooth, confirm the setup.
-5. Otherwise, select your adapter from the list of discovered Bluetooth
-   devices, or enter its MAC address manually.
-6. Choose a vehicle profile source (None, OBDb, or WiCAN).
-7. If importing from OBDb: select make → model → year.
-8. Select which standard Mode 01 PIDs to poll.
-9. Review and confirm.
+1. If your adapter is discovered via Bluetooth, open **Settings** → **Devices & services** and select **Add** on the discovered **ELM327 OBD-II BLE** card.
+2. Otherwise, click the button above (or select **Add integration** → **ELM327 OBD-II BLE**) and pick your adapter from the list of discovered connectable Bluetooth devices.
+3. The integration probes the adapter, auto-detects its GATT read/write characteristics, checks `AT RV` voltage support, and scans ECU-supported Mode 01 PIDs. If auto-detection fails, you are prompted to pick the RX and TX characteristics manually.
+4. Choose a vehicle profile source (**None / Standard OBD-II Only**, **Import from OBDb community**, or **Import from WiCAN repository**).
+5. Select which standard Mode 01 PIDs and (if a profile was imported) custom PIDs to enable.
 
 ### Installation parameters
 
-- **Bluetooth address**: The MAC address of your ELM327 BLE adapter.
-  Auto-discovered via Bluetooth; can be entered manually if not found.
-- **Read (RX) Characteristic UUID**: The GATT characteristic UUID for reading
-  data from the adapter. Auto-discovered; defaults to
-  `0000fff1-0000-1000-8000-00805f9b34fb`.
-- **Write (TX) Characteristic UUID**: The GATT characteristic UUID for writing
-  commands to the adapter. Auto-discovered; defaults to
-  `0000fff2-0000-1000-8000-00805f9b34fb`.
+- **Bluetooth address**: Selected from discovered connectable BLE devices.
+- **Read (RX) Characteristic UUID**: GATT characteristic used for receiving adapter notifications. Auto-discovered for most adapters (default `0000fff1-0000-1000-8000-00805f9b34fb`).
+- **Write (TX) Characteristic UUID**: GATT characteristic used for writing commands. Auto-discovered for most adapters (default `0000fff2-0000-1000-8000-00805f9b34fb`).
+
+### Reconfiguring the integration
+
+To replace your BLE adapter, re-probe GATT characteristic UUIDs, or switch/re-import a vehicle profile from OBDb or WiCAN without deleting your integration:
+
+1. Go to **Settings** → **Devices & services** → **ELM327 OBD-II BLE**.
+2. Open the three-dots menu (**⋮**) on your device entry and select **Reconfigure**.
+3. Keep the current adapter or pick a replacement, verify the connection, and either keep your existing vehicle profile or import a new one.
 
 ### Configuration options
 
-The following options can be changed after setup via **Configure**:
+Select **Configure** on the integration entry to adjust:
 
-- **Vehicle profile**: The source of custom PID definitions (None, OBDb, WiCAN,
-  or manual).
-- **Standard OBD-II PIDs**: Which standard Mode 01 PIDs to poll.
-- **Custom PIDs**: Add, edit, or delete custom PID definitions.
 - **Battery protection**:
-  - **Query battery voltage via AT RV**: Enables the ignition-on/off detection
-    state machine.
-  - **Ignition on threshold (V)**: Voltage above which the car is considered
-    "on" (default: 13.1V).
-  - **Ignition off threshold (V)**: Voltage below which the car is considered
-    "off" (default: 13.0V).
-  - **Post-shutdown grace period (seconds)**: How long to keep polling before
-    transitioning to "car off" (default: 30s).
+  - **Query battery voltage via AT RV**: Enables ignition-on/off detection via `AT RV` (default: enabled).
+  - **Ignition on threshold (V)**: Voltage at or above which the vehicle is treated as running (default: `13.1 V`). Must be higher than the off threshold.
+  - **Ignition off threshold (V)**: Voltage below which the vehicle enters the grace period and then `car_off` (default: `13.0 V`).
+  - **Post-shutdown grace period (seconds)**: How long to keep fast polling after voltage drops below the off threshold (default: `30 s`).
+- **Standard OBD-II PIDs**: Add or remove standard Mode 01 sensors. When the vehicle is reachable, the list is filtered to ECU-supported PIDs (while preserving any already-enabled PIDs); if unreachable, all known standard PIDs are offered.
+- **Custom PIDs**: Add, edit, or delete custom (proprietary) PID definitions using either shorthand formulas (`B(4)/2.55`, `B(4,5)/4`, `S(3)`, `BIT(2,0)`) or structured `fmt` bit-extraction fields (`bix`, `len`, `mul`, `div`, `add`, `sign`, `blsb`, `min`, `max`, `map`) plus CAN addressing (`ATSH`, `ATCRA`, extra AT commands) and display metadata. Changes remain staged in memory until you choose **Apply changes and close**; choosing **< Back to menu** discards staged edits.
 
-The on threshold must be higher than the off threshold.
+#### Disabling the voltage check
 
-If you don't want the voltage-based state machine at all — for example, on a
-vehicle whose OBD-II port is only powered when the ignition is on — uncheck
-**Query battery voltage via AT RV**. The integration will then:
+If your vehicle's OBD-II port is only powered when the ignition is on, you may uncheck **Query battery voltage via AT RV**. The integration will then:
 
-- Poll every 5 seconds continuously (no car-off / grace-period / slow-poll
-  states).
-- Send the full query plan (all enabled standard + custom PIDs) on every
-  cycle.
-- Show the **Battery Voltage** sensor as `unknown` (no `AT RV` data is
-  collected).
-- Show the **Adapter State** sensor as `car_on` whenever the adapter is
-  reachable, and `out_of_range` when it isn't.
+- Poll every 5 seconds continuously while the adapter is reachable (skipping `grace_period` and `car_off`).
+- Show the **Battery Voltage** sensor as `unavailable` (no `AT RV` readings are collected).
+- Show **Adapter State** as `car_on` while reachable and `out_of_range` when unreachable.
 
-Do **not** uncheck this option on vehicles where the OBD-II port stays powered
-when the engine is off. Without the state machine, the integration will keep
-polling 24/7 and can drain the 12V auxiliary battery over hours or days.
+> [!WARNING]
+> Do **not** disable the voltage check on vehicles whose OBD-II port remains powered when parked. Continuous 24/7 polling can drain the 12V auxiliary battery.
 
 ## Sensors
 
 ### Standard OBD-II sensors
 
-When using the default profile, the following sensor is created by default:
-
-- **Fuel Level** — Mode 01 PID 0x2F (%)
-
-Additional standard PIDs can be enabled via the integration options (engine
-speed, vehicle speed, engine coolant temperature, ambient air temperature,
-vehicle voltage, engine load, MAF rate, engine run time, and 160+ others).
+Created for each enabled SAE J1979 Mode 01 PID (default: **Fuel Level**). Measurement sensors restore and retain their last known value across Home Assistant restarts and while the vehicle is parked or out of range.
 
 ### Custom sensors
 
-When importing a vehicle profile from OBDb or WiCAN, vehicle-specific sensors
-are created. For example, the VW e-Golf profile provides:
-
-- **Battery SOC (BMS)** — state of charge from the battery management system
-  (%)
-- **Battery SOC (displayed)** — state of charge as shown on the dashboard (%)
-- **Battery Pack Voltage** — high-voltage battery pack voltage (V)
-- **Battery Pack Current** — high-voltage battery pack current (A)
-- **Odometer** — total distance traveled (km)
+Created for each custom PID imported from OBDb, imported from WiCAN, or defined manually (for example: **Battery SOC (BMS)**, **Battery Pack Voltage**, **Battery Pack Current**, and **Odometer**). Numeric custom sensors and enumeration (`map`) custom sensors both restore and retain their last known state across restarts.
 
 ### Diagnostic sensors
 
-- **Adapter State** — the polling state machine state (`car_on`, `car_off`,
-  `grace_period`, `out_of_range`).
-- **Battery Voltage** — the 12V auxiliary battery voltage from `AT RV` (V).
+- **Adapter State** (`enum`, diagnostic): Current state of the polling state machine (`car_on`, `grace_period`, `car_off`, `out_of_range`).
+- **Battery Voltage** (`voltage`, diagnostic): 12V auxiliary battery voltage reported by `AT RV` (created when the adapter supports `AT RV`; shows `unavailable` when out of range or when voltage checking is disabled).
 
-## Data updates
+## Data updates and battery protection
 
-The integration uses a voltage-gated polling state machine to protect the
-vehicle's 12V auxiliary battery:
+Polling intervals are fixed and adapt automatically to the vehicle's state:
 
-- **Car on** (voltage ≥ on threshold): Polls every 5 seconds for real-time
-  data.
-- **Grace period** (voltage dropped below off threshold): Keeps polling every
-  5 seconds for the configured grace period (default 30 seconds) to handle
-  brief voltage dips.
-- **Car off** (grace period expired): Polls every 300 seconds (5 minutes) to
-  check if the car has been turned back on.
-- **Out of range** (adapter not in BLE range): Polls every 3600 seconds (1
-  hour) to check if the adapter has come back in range. Polling resumes
-  immediately when the adapter advertises again.
-
-Voltage is read via the `AT RV` command (adapter-reported, not a Mode 01 PID).
-This works even when the ECU is asleep.
-
-Polling intervals are fixed and not user-configurable, per the Home Assistant
-integration quality scale guidelines.
+| State | Poll interval | Behavior |
+| --- | --- | --- |
+| `car_on` | 5 seconds | Keeps BLE connected and polls all enabled standard and custom PIDs. |
+| `grace_period` | 5 seconds | Voltage dropped below the off threshold; keeps polling for the configured grace period to ride out brief dips. |
+| `car_off` | 300 seconds (5 minutes) | Disconnects the BLE GATT link between checks to free Bluetooth proxy slots and let the adapter sleep; reconnects every 5 minutes only to read `AT RV`. |
+| `out_of_range` | 3600 seconds (1 hour) | Adapter is not reachable; a Bluetooth advertisement callback wakes the coordinator immediately when the vehicle returns in range. |
 
 ## Known limitations
 
-### BLE-only
-
-This integration only supports Bluetooth Low Energy (BLE) ELM327 adapters.
-USB and WiFi adapters are not supported.
-
-### Formula limitations
-
-Custom PID formulas use a structured `fmt` representation (matching OBDb's
-format) that supports:
-
-- Contiguous bit field extraction (bix + len)
-- Linear scaling (mul/div/add)
-- Signed values (two's complement)
-- Byte-swap for Intel byte order (blsb)
-- Clamping (min/max)
-- Enumerations (map)
-
-Non-contiguous bit fields and multi-field arithmetic
-(e.g., `voltage × current = power`) are not supported. Approximately 1% of
-WiCAN profile formulas use these patterns and are skipped on import. OBDb
-profiles are fully supported.
-
-### WiCAN profile accuracy
-
-Some WiCAN profiles contain incorrect byte indices in their formulas (e.g., a
-32-bit value specified as non-contiguous bytes when the actual CAN frame
-layout is contiguous). OBDb profiles are generally more accurate because they
-enforce contiguous bit fields in their schema.
-
-### Multi-ECU responses
-
-The integration does not set `ATCRA` (receive filter) when importing from
-OBDb's matrix data alone. On vehicles with multiple ECUs responding to the
-same query, the integration may pick up the wrong ECU's response. Importing
-the per-vehicle repo `default.json` (done automatically in the config flow)
-provides `ATCRA` filters that resolve this.
+- **BLE-only**: USB, Wi-Fi, and Classic Bluetooth (SPP) ELM327 adapters are not supported.
+- **Structured formula scope**: Custom PID formulas use a contiguous bit-field `fmt` representation (matching OBDb) supporting bit extraction, linear scaling, two's-complement signedness, Intel byte order (`blsb`), clamping, null sentinels, and enumeration maps. Multi-field arithmetic (e.g. `voltage * current`) is not supported.
+- **Clone adapter quirks**: Some inexpensive ELM327 clones do not properly implement `ATSH` / `ATCRA` / flow-control commands needed for manufacturer-specific Mode 22 PIDs, or fail to report voltage via `AT RV`.
 
 ## Troubleshooting
 
-### Adapter not found
+### Adapter not found during setup or startup
 
-- Ensure the adapter is plugged into the vehicle's OBD-II port and powered
-  (the vehicle doesn't need to be running, but the port provides 12V).
-- Check that Bluetooth is enabled and the adapter is in range.
+- Verify the adapter is plugged into the OBD-II port and powered (some vehicles only power the port with ignition on).
+- Confirm Home Assistant's [Bluetooth](https://www.home-assistant.io/integrations/bluetooth) integration (or an ESPHome Bluetooth Proxy) sees the adapter as a **connectable** device.
 - Try unplugging and re-plugging the adapter.
-- Check the Bluetooth integration for the adapter's MAC address.
 
-### No data / sensors show unavailable
+### Sensors show `unknown` or stop updating
 
-- Ensure the vehicle's ignition is on (or at least in accessory mode).
-- Some vehicles only power the OBD-II port when the engine is running.
-- Check the **Adapter State** sensor — if it shows `out_of_range`, the adapter
-  isn't reachable.
-- Check the **Battery Voltage** sensor — if it's below the off threshold, the
-  integration has entered `car_off` state.
+- Check **Adapter State**:
+  - `out_of_range`: The vehicle is out of Bluetooth range or the adapter is unpowered.
+  - `car_off`: Voltage dropped below the off threshold; sensor polling resumes automatically when the vehicle starts or charges (voltage rises above the on threshold).
+- If standard PIDs work but custom PIDs stay `unknown`, your ELM327 clone may not support CAN header switching (`ATSH`) or flow control (`ATFCSM1`).
 
-### Wrong values
+### Wrong values on custom sensors
 
-- If using a WiCAN profile, try the equivalent OBDb profile instead (OBDb
-  profiles are generally more accurate).
-- For custom PIDs, verify the `fmt` fields (bix, len, div) match your
-  vehicle's ECU response layout.
-- Check the OBDb website for your vehicle to compare expected values.
-- Some inexpensive ELM327 adapters may not properly support CAN header
-  switching (ATSH), which can cause custom PIDs that require addressing
-  non-default ECUs to fail or return incorrect data. If custom PID sensors
-  show `unknown` but standard PIDs work, try a different adapter.
+- Prefer **OBDb** profiles over WiCAN profiles where available, as OBDb enforces exact bit-field definitions and per-ECU `ATCRA` filters.
+- Adjust `bix`, `len`, `mul`, `div`, `add`, `sign`, or `blsb` under **Configure** → **Custom PIDs**.
 
-### BUFFER FULL errors
+### Frequent disconnects or `BUFFER FULL`
 
-The ELM327 adapter's internal buffer can overflow when polling too many PIDs
-too quickly. Reduce the number of enabled PIDs in the integration options.
-
-### Connection drops frequently
-
-- Move the Bluetooth adapter closer to the OBD-II port.
-- Check for interference from other BLE devices.
-- Some cheap ELM327 clones have poor BLE antennas — try a different adapter.
+- Reduce the number of enabled PIDs in **Configure**.
+- Move a Bluetooth proxy closer to the vehicle's parking spot.
 
 ## Examples
 
@@ -337,41 +208,41 @@ too quickly. Reduce the number of enabled PIDs in the integration options.
 
 ```yaml
 alias: "Low fuel alert"
-trigger:
-  - platform: numeric_state
+triggers:
+  - trigger: numeric_state
     entity_id: sensor.my_car_fuel_level
     below: 25
-action:
-  - service: notify.mobile_app_my_phone
+actions:
+  - action: notify.mobile_app_my_phone
     data:
       message: "Fuel level is at {{ states('sensor.my_car_fuel_level') }}% — time to refuel"
 ```
 
-### Battery voltage monitoring
+### Low 12V auxiliary battery alert
 
 ```yaml
 alias: "12V battery low voltage"
-trigger:
-  - platform: numeric_state
+triggers:
+  - trigger: numeric_state
     entity_id: sensor.my_car_battery_voltage
     below: 12.0
     for:
       minutes: 10
-action:
-  - service: notify.mobile_app_my_phone
+actions:
+  - action: notify.mobile_app_my_phone
     data:
-      message: "12V battery voltage is low ({{ states('sensor.my_car_battery_voltage') }}V) — possible parasitic drain"
+      message: "12V battery voltage is low ({{ states('sensor.my_car_battery_voltage') }} V) — check for parasitic drain"
 ```
 
-### EV state of charge tracking
+### Daily EV state-of-charge snapshot
 
 ```yaml
-alias: "Log daily SOC"
-trigger:
-  - platform: time
+alias: "Log daily EV state of charge"
+triggers:
+  - trigger: time
     at: "23:59:00"
-action:
-  - service: input_number.set_value
+actions:
+  - action: input_number.set_value
     target:
       entity_id: input_number.ev_soc_log
     data:
@@ -380,21 +251,16 @@ action:
 
 ## Removing the integration
 
-This integration follows standard integration removal. No extra steps are
-required.
+This integration follows standard Home Assistant removal:
 
-To remove a device from Home Assistant, go to **Settings** → **Devices &
-services** → **ELM327 OBD-II BLE** → click the device → ⋮ → **Delete device**.
+1. Go to **Settings** → **Devices & services** → **ELM327 OBD-II BLE**.
+2. Open the three-dots menu (**⋮**) on the device entry and select **Delete**.
 
 ## License
 
-This integration is released under the Apache License 2.0.
+This integration is released under the [Apache License 2.0](LICENSE).
 
-Vehicle profile data is fetched at runtime from:
+Vehicle profile data is fetched at runtime and is not redistributed with this integration:
 
-- [OBDb](https://github.com/OBDb) — by OBDb contributors, licensed under
-  [CC BY-SA 4.0](https://creativecommons.org/licenses/by-sa/4.0/)
-- [WiCAN](https://github.com/meatpiHQ/wican-fw) — licensed under
-  [GPL-3.0](https://www.gnu.org/licenses/gpl-3.0.html)
-
-Profile data is not redistributed with this integration.
+- [OBDb](https://github.com/OBDb) — licensed under [CC BY-SA 4.0](https://creativecommons.org/licenses/by-sa/4.0/)
+- [WiCAN](https://github.com/meatpiHQ/wican-fw) — licensed under [GPL-3.0](https://www.gnu.org/licenses/gpl-3.0.html)
