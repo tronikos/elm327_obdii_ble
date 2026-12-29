@@ -36,11 +36,17 @@ from elm327_obdii import (
 )
 import pytest
 
-from homeassistant.config_entries import SOURCE_BLUETOOTH, SOURCE_USER
+from homeassistant.config_entries import SOURCE_BLUETOOTH, SOURCE_USER, ConfigEntryState
 from homeassistant.const import CONF_ADDRESS
 from homeassistant.core import HomeAssistant
 from homeassistant.data_entry_flow import AbortFlow, FlowResultType
 from homeassistant.exceptions import HomeAssistantError
+from homeassistant.helpers import (
+    area_registry as ar,
+    device_registry as dr,
+    entity_registry as er,
+)
+from homeassistant.helpers.device_registry import format_mac
 
 from . import (
     OBD_SERVICE_INFO,
@@ -50,16 +56,19 @@ from . import (
     SAMPLE_WICAN_PROFILES,
     TEST_ADDRESS,
     TEST_ADDRESS_2,
+    TEST_UNIQUE_ID,
     TEST_UNIQUE_ID_2,
     make_service_info,
+    setup_integration,
 )
 
 from pytest_homeassistant.common import MockConfigEntry
 from pytest_homeassistant.components.bluetooth import inject_bluetooth_service_info
 
-pytestmark = pytest.mark.usefixtures("mock_setup_entry", "enable_bluetooth")
+pytestmark = pytest.mark.usefixtures("enable_bluetooth")
 
 
+@pytest.mark.usefixtures("mock_setup_entry")
 async def test_bluetooth_discovery_happy_path(
     hass: HomeAssistant,
     mock_probe_adapter: MagicMock,
@@ -101,6 +110,7 @@ async def test_bluetooth_discovery_happy_path(
     }
 
 
+@pytest.mark.usefixtures("mock_setup_entry")
 async def test_bluetooth_discovery_already_configured_and_stale_device(
     hass: HomeAssistant,
     mock_config_entry: MockConfigEntry,
@@ -125,6 +135,7 @@ async def test_bluetooth_discovery_already_configured_and_stale_device(
     assert result["reason"] == "device_not_found"
 
 
+@pytest.mark.usefixtures("mock_setup_entry")
 async def test_user_flow_no_devices_and_disappeared_device(
     hass: HomeAssistant,
     mock_probe_adapter: MagicMock,
@@ -171,6 +182,7 @@ async def test_user_flow_no_devices_and_disappeared_device(
     assert result["title"] == "ELM327 (EEFF)"
 
 
+@pytest.mark.usefixtures("mock_setup_entry")
 async def test_manual_uuid_connection_step_validation_and_aborts(
     hass: HomeAssistant,
     mock_probe_adapter: MagicMock,
@@ -281,6 +293,7 @@ async def test_manual_uuid_connection_step_validation_and_aborts(
     assert result["reason"] == "device_not_found"
 
 
+@pytest.mark.usefixtures("mock_setup_entry")
 async def test_wican_import_flow_errors_back_and_success(
     hass: HomeAssistant,
     mock_probe_adapter: MagicMock,
@@ -344,6 +357,7 @@ async def test_wican_import_flow_errors_back_and_success(
     assert len(result["options"][CONF_PROFILE]["custom_pids"]) == 1
 
 
+@pytest.mark.usefixtures("mock_setup_entry")
 async def test_obdb_import_flow_errors_navigation_and_success(
     hass: HomeAssistant,
     mock_probe_adapter: MagicMock,
@@ -454,22 +468,72 @@ async def test_reconfigure_flow_keep_and_replace_adapter(
     hass: HomeAssistant,
     mock_config_entry: MockConfigEntry,
     mock_probe_adapter: MagicMock,
+    mock_poller: MagicMock,
+    area_registry: ar.AreaRegistry,
+    device_registry: dr.DeviceRegistry,
+    entity_registry: er.EntityRegistry,
 ) -> None:
-    """Reconfigure keeps current profile or switches adapter + updates profile."""
-    mock_config_entry.add_to_hass(hass)
+    """Reconfigure preserves entities, customizations, and device across adapter swaps."""
+    inject_bluetooth_service_info(hass, OBD_SERVICE_INFO)
+    await setup_integration(hass, mock_config_entry)
+    assert mock_config_entry.state is ConfigEntryState.LOADED
 
-    # Case 1: Adapter out of range -> device_not_found error; then keep profile.
+    garage = area_registry.async_create("Garage")
+    driveway = area_registry.async_create("Driveway")
+
+    device = device_registry.async_get_device_by_connection(
+        (dr.CONNECTION_BLUETOOTH, TEST_UNIQUE_ID), mock_config_entry.entry_id
+    )
+    assert device is not None
+    original_device_id = device.id
+    device_registry.async_update_device(
+        original_device_id,
+        name_by_user="My e-Golf",
+        area_id=garage.id,
+    )
+
+    # Customize entity_id, name, and area to verify user customizations survive swaps.
+    entity_registry.async_update_entity(
+        "sensor.obdii_eeff_fuel_level",
+        new_entity_id="sensor.my_car_gas_tank",
+        name="Gas Tank",
+        area_id=driveway.id,
+    )
+    entity_registry.async_update_entity(
+        "sensor.obdii_eeff_battery_soc",
+        name="Traction Battery",
+    )
+
+    initial_entities = {
+        ent.entity_id: ent.unique_id
+        for ent in er.async_entries_for_config_entry(
+            entity_registry, mock_config_entry.entry_id
+        )
+    }
+    assert initial_entities == {
+        "sensor.my_car_gas_tank": f"{TEST_UNIQUE_ID}-std-fuel_level",
+        "sensor.obdii_eeff_battery_soc": f"{TEST_UNIQUE_ID}-custom-egolf-soc",
+        "sensor.obdii_eeff_charge_state": f"{TEST_UNIQUE_ID}-custom-charge-state",
+        "sensor.obdii_eeff_adapter_state": f"{TEST_UNIQUE_ID}-adapter-state",
+        "sensor.obdii_eeff_battery_voltage": f"{TEST_UNIQUE_ID}-battery-voltage",
+    }
+
+    # Case 1: Adapter temporarily out of range -> device_not_found error; then keep
+    # same adapter + profile and verify registries remain untouched.
     result = await mock_config_entry.start_reconfigure_flow(hass)
     assert result["type"] is FlowResultType.FORM
     assert result["step_id"] == "reconfigure"
 
-    result = await hass.config_entries.flow.async_configure(
-        result["flow_id"], user_input={CONF_ADDRESS: TEST_ADDRESS}
-    )
+    with patch(
+        "custom_components.elm327_obdii_ble.config_flow.async_ble_device_from_address",
+        return_value=None,
+    ):
+        result = await hass.config_entries.flow.async_configure(
+            result["flow_id"], user_input={CONF_ADDRESS: TEST_ADDRESS}
+        )
     assert result["type"] is FlowResultType.FORM
     assert result["errors"] == {"base": "device_not_found"}
 
-    inject_bluetooth_service_info(hass, OBD_SERVICE_INFO)
     result = await hass.config_entries.flow.async_configure(
         result["flow_id"], user_input={CONF_ADDRESS: TEST_ADDRESS}
     )
@@ -478,16 +542,101 @@ async def test_reconfigure_flow_keep_and_replace_adapter(
     result = await hass.config_entries.flow.async_configure(
         result["flow_id"], user_input={"profile": "__keep__"}
     )
+    await hass.async_block_till_done()
     assert result["type"] is FlowResultType.ABORT
     assert result["reason"] == "reconfigure_successful"
+    assert mock_config_entry.state is ConfigEntryState.LOADED
     assert mock_config_entry.data[CONF_ADDRESS] == TEST_ADDRESS
     assert len(mock_config_entry.options[CONF_PROFILE]["custom_pids"]) == 2
+    assert {
+        ent.entity_id: ent.unique_id
+        for ent in er.async_entries_for_config_entry(
+            entity_registry, mock_config_entry.entry_id
+        )
+    } == initial_entities
+    devices = dr.async_entries_for_config_entry(
+        device_registry, mock_config_entry.entry_id
+    )
+    assert len(devices) == 1
+    assert devices[0].id == original_device_id
+    assert devices[0].connections == {(dr.CONNECTION_BLUETOOTH, TEST_UNIQUE_ID)}
 
-    # Case 2: Switch to a replacement adapter and switch profile to standard-only.
+    # Case 2: Swap to a replacement adapter while keeping the current profile.
     inject_bluetooth_service_info(hass, OBD_SERVICE_INFO_2)
     result = await mock_config_entry.start_reconfigure_flow(hass)
     result = await hass.config_entries.flow.async_configure(
         result["flow_id"], user_input={CONF_ADDRESS: TEST_ADDRESS_2}
+    )
+    assert result["step_id"] == "vehicle"
+    result = await hass.config_entries.flow.async_configure(
+        result["flow_id"], user_input={"profile": "__keep__"}
+    )
+    await hass.async_block_till_done()
+    assert result["type"] is FlowResultType.ABORT
+    assert result["reason"] == "reconfigure_successful"
+    assert mock_config_entry.state is ConfigEntryState.LOADED
+    assert mock_config_entry.unique_id == TEST_UNIQUE_ID_2
+    assert mock_config_entry.data[CONF_ADDRESS] == TEST_ADDRESS_2
+    # Battery options are preserved!
+    assert mock_config_entry.options[CONF_VOLTAGE_ON] == DEFAULT_VOLTAGE_ON
+
+    # Existing device moved in place — no orphan or duplicate device created.
+    devices = dr.async_entries_for_config_entry(
+        device_registry, mock_config_entry.entry_id
+    )
+    assert len(devices) == 1
+    assert devices[0].id == original_device_id
+    assert devices[0].name_by_user == "My e-Golf"
+    assert devices[0].area_id == garage.id
+    assert devices[0].connections == {(dr.CONNECTION_BLUETOOTH, TEST_UNIQUE_ID_2)}
+    assert devices[0].identifiers == set()
+    assert (
+        device_registry.async_get_device_by_connection(
+            (dr.CONNECTION_BLUETOOTH, TEST_UNIQUE_ID), mock_config_entry.entry_id
+        )
+        is None
+    )
+
+    # All 5 entities preserved in place with migrated unique IDs and zero orphans.
+    migrated_entities = er.async_entries_for_config_entry(
+        entity_registry, mock_config_entry.entry_id
+    )
+    assert {ent.entity_id: ent.unique_id for ent in migrated_entities} == {
+        "sensor.my_car_gas_tank": f"{TEST_UNIQUE_ID_2}-std-fuel_level",
+        "sensor.obdii_eeff_battery_soc": f"{TEST_UNIQUE_ID_2}-custom-egolf-soc",
+        "sensor.obdii_eeff_charge_state": f"{TEST_UNIQUE_ID_2}-custom-charge-state",
+        "sensor.obdii_eeff_adapter_state": f"{TEST_UNIQUE_ID_2}-adapter-state",
+        "sensor.obdii_eeff_battery_voltage": f"{TEST_UNIQUE_ID_2}-battery-voltage",
+    }
+    assert all(ent.device_id == original_device_id for ent in migrated_entities)
+
+    gas_entry = entity_registry.async_get("sensor.my_car_gas_tank")
+    assert gas_entry is not None
+    assert gas_entry.name == "Gas Tank"
+    assert gas_entry.area_id == driveway.id
+
+    soc_entry = entity_registry.async_get("sensor.obdii_eeff_battery_soc")
+    assert soc_entry is not None
+    assert soc_entry.name == "Traction Battery"
+
+    assert hass.states.get("sensor.my_car_gas_tank").state == "64.5"
+    assert hass.states.get("sensor.obdii_eeff_battery_voltage").state == "14.2"
+
+    # Case 3: Swap adapter again AND change profile to standard-only with ATRV
+    # unsupported -> obsolete custom and voltage sensors are removed after migration.
+    test_address_3 = "AA:11:22:33:44:55"
+    test_unique_id_3 = format_mac(test_address_3)
+    inject_bluetooth_service_info(hass, make_service_info(test_address_3, "ELM327-3"))
+    mock_probe_adapter.return_value = ConnectionTestResult(
+        success=False,
+        uuid_write=DEFAULT_UUID_WRITE,
+        uuid_read=DEFAULT_UUID_READ,
+        scanned_supported=["FUEL_LEVEL", "ENGINE_SPEED"],
+    )
+
+    result = await mock_config_entry.start_reconfigure_flow(hass)
+    result = await hass.config_entries.flow.async_configure(
+        result["flow_id"], user_input={CONF_ADDRESS: test_address_3}
     )
     assert result["step_id"] == "vehicle"
     result = await hass.config_entries.flow.async_configure(
@@ -497,15 +646,181 @@ async def test_reconfigure_flow_keep_and_replace_adapter(
     result = await hass.config_entries.flow.async_configure(
         result["flow_id"], user_input={"standard_pids": ["FUEL_LEVEL"]}
     )
+    await hass.async_block_till_done()
     assert result["type"] is FlowResultType.ABORT
     assert result["reason"] == "reconfigure_successful"
-    assert mock_config_entry.unique_id == TEST_UNIQUE_ID_2
-    assert mock_config_entry.data[CONF_ADDRESS] == TEST_ADDRESS_2
+    assert mock_config_entry.state is ConfigEntryState.LOADED
+    assert mock_config_entry.unique_id == test_unique_id_3
+    assert mock_config_entry.data[CONF_ADDRESS] == test_address_3
+    assert mock_config_entry.data[CONF_ATRV_SUPPORTED] is False
     assert mock_config_entry.options[CONF_PROFILE]["custom_pids"] == []
-    # Battery options are preserved!
     assert mock_config_entry.options[CONF_VOLTAGE_ON] == DEFAULT_VOLTAGE_ON
 
+    remaining_entities = er.async_entries_for_config_entry(
+        entity_registry, mock_config_entry.entry_id
+    )
+    assert {ent.entity_id: ent.unique_id for ent in remaining_entities} == {
+        "sensor.my_car_gas_tank": f"{test_unique_id_3}-std-fuel_level",
+        "sensor.obdii_eeff_adapter_state": f"{test_unique_id_3}-adapter-state",
+    }
+    assert all(ent.device_id == original_device_id for ent in remaining_entities)
+    devices = dr.async_entries_for_config_entry(
+        device_registry, mock_config_entry.entry_id
+    )
+    assert len(devices) == 1
+    assert devices[0].id == original_device_id
+    assert devices[0].name_by_user == "My e-Golf"
+    assert devices[0].area_id == garage.id
+    assert devices[0].connections == {(dr.CONNECTION_BLUETOOTH, test_unique_id_3)}
 
+
+@pytest.mark.usefixtures("mock_setup_entry")
+async def test_reconfigure_registry_migration_edge_cases(
+    hass: HomeAssistant,
+    mock_probe_adapter: MagicMock,
+    device_registry: dr.DeviceRegistry,
+    entity_registry: er.EntityRegistry,
+) -> None:
+    """Reconfigure handles missing devices, unmatched prefixes, and collisions safely."""
+    # Case 1: No device registered yet and config entry unique_id is None (legacy
+    # fallback to entry_id prefix).
+    legacy_entry = MockConfigEntry(
+        domain=DOMAIN,
+        entry_id="01TESTLEGACY00000000000001",
+        title="OBDII (EEFF)",
+        unique_id=None,
+        data={
+            CONF_ADDRESS: TEST_ADDRESS,
+            CONF_ATRV_SUPPORTED: True,
+            CONF_UUID_READ: DEFAULT_UUID_READ,
+            CONF_UUID_WRITE: DEFAULT_UUID_WRITE,
+        },
+        options={
+            CONF_PROFILE: ProfileConfig(standard_pids=["FUEL_LEVEL"]).to_dict(),
+            CONF_VOLTAGE_CHECK: True,
+            CONF_VOLTAGE_ON: DEFAULT_VOLTAGE_ON,
+            CONF_VOLTAGE_OFF: DEFAULT_VOLTAGE_OFF,
+            CONF_GRACE_PERIOD: DEFAULT_GRACE_PERIOD,
+        },
+    )
+    legacy_entry.add_to_hass(hass)
+    legacy_fuel = entity_registry.async_get_or_create(
+        "sensor",
+        DOMAIN,
+        f"{legacy_entry.entry_id}-std-fuel_level",
+        config_entry=legacy_entry,
+    )
+    inject_bluetooth_service_info(hass, OBD_SERVICE_INFO_2)
+    result = await legacy_entry.start_reconfigure_flow(hass)
+    result = await hass.config_entries.flow.async_configure(
+        result["flow_id"], user_input={CONF_ADDRESS: TEST_ADDRESS_2}
+    )
+    result = await hass.config_entries.flow.async_configure(
+        result["flow_id"], user_input={"profile": "__keep__"}
+    )
+    assert result["type"] is FlowResultType.ABORT
+    assert result["reason"] == "reconfigure_successful"
+    migrated_legacy = entity_registry.async_get(legacy_fuel.entity_id)
+    assert migrated_legacy is not None
+    assert migrated_legacy.unique_id == f"{TEST_UNIQUE_ID_2}-std-fuel_level"
+    assert (
+        dr.async_entries_for_config_entry(device_registry, legacy_entry.entry_id) == []
+    )
+
+    # Remove legacy_entry so TEST_UNIQUE_ID_2 is free for Case 2.
+    await hass.config_entries.async_remove(legacy_entry.entry_id)
+
+    # Case 2: Unrelated entity prefix, entity unique_id collision, and device
+    # connection collision on the same config entry are skipped without crashing.
+    entry = MockConfigEntry(
+        domain=DOMAIN,
+        entry_id="01TESTCOLLIDE0000000000002",
+        title="OBDII (EEFF)",
+        unique_id=TEST_UNIQUE_ID,
+        data={
+            CONF_ADDRESS: TEST_ADDRESS,
+            CONF_ATRV_SUPPORTED: True,
+            CONF_UUID_READ: DEFAULT_UUID_READ,
+            CONF_UUID_WRITE: DEFAULT_UUID_WRITE,
+        },
+        options={
+            CONF_PROFILE: ProfileConfig(standard_pids=["FUEL_LEVEL"]).to_dict(),
+            CONF_VOLTAGE_CHECK: True,
+            CONF_VOLTAGE_ON: DEFAULT_VOLTAGE_ON,
+            CONF_VOLTAGE_OFF: DEFAULT_VOLTAGE_OFF,
+            CONF_GRACE_PERIOD: DEFAULT_GRACE_PERIOD,
+        },
+    )
+    entry.add_to_hass(hass)
+
+    normal_ent = entity_registry.async_get_or_create(
+        "sensor",
+        DOMAIN,
+        f"{TEST_UNIQUE_ID}-std-fuel_level",
+        config_entry=entry,
+    )
+    unrelated_ent = entity_registry.async_get_or_create(
+        "sensor",
+        DOMAIN,
+        "other-prefix-sensor",
+        config_entry=entry,
+    )
+    colliding_old = entity_registry.async_get_or_create(
+        "sensor",
+        DOMAIN,
+        f"{TEST_UNIQUE_ID}-adapter-state",
+        config_entry=entry,
+    )
+    colliding_target = entity_registry.async_get_or_create(
+        "sensor",
+        DOMAIN,
+        f"{TEST_UNIQUE_ID_2}-adapter-state",
+        config_entry=entry,
+    )
+    old_dev = device_registry.async_get_or_create(
+        config_entry_id=entry.entry_id,
+        connections={(dr.CONNECTION_BLUETOOTH, TEST_UNIQUE_ID)},
+    )
+    target_dev = device_registry.async_get_or_create(
+        config_entry_id=entry.entry_id,
+        connections={(dr.CONNECTION_BLUETOOTH, TEST_UNIQUE_ID_2)},
+    )
+
+    result = await entry.start_reconfigure_flow(hass)
+    result = await hass.config_entries.flow.async_configure(
+        result["flow_id"], user_input={CONF_ADDRESS: TEST_ADDRESS_2}
+    )
+    result = await hass.config_entries.flow.async_configure(
+        result["flow_id"], user_input={"profile": "__keep__"}
+    )
+    assert result["type"] is FlowResultType.ABORT
+    assert result["reason"] == "reconfigure_successful"
+
+    assert (
+        entity_registry.async_get(normal_ent.entity_id).unique_id
+        == f"{TEST_UNIQUE_ID_2}-std-fuel_level"
+    )
+    assert (
+        entity_registry.async_get(unrelated_ent.entity_id).unique_id
+        == "other-prefix-sensor"
+    )
+    assert (
+        entity_registry.async_get(colliding_old.entity_id).unique_id
+        == f"{TEST_UNIQUE_ID}-adapter-state"
+    )
+    assert (
+        entity_registry.async_get(colliding_target.entity_id).unique_id
+        == f"{TEST_UNIQUE_ID_2}-adapter-state"
+    )
+    assert device_registry.async_get(old_dev.id).connections == {
+        (dr.CONNECTION_BLUETOOTH, TEST_UNIQUE_ID)
+    }
+    assert device_registry.async_get(target_dev.id).connections == {
+        (dr.CONNECTION_BLUETOOTH, TEST_UNIQUE_ID_2)
+    }
+
+
+@pytest.mark.usefixtures("mock_setup_entry")
 async def test_reconfigure_flow_collision_aborts(
     hass: HomeAssistant,
     mock_config_entry: MockConfigEntry,
@@ -542,6 +857,7 @@ async def test_reconfigure_flow_collision_aborts(
     assert exc_info.value.reason == "already_configured"
 
 
+@pytest.mark.usefixtures("mock_setup_entry")
 async def test_options_battery_and_standard_pids(
     hass: HomeAssistant,
     mock_config_entry: MockConfigEntry,
@@ -641,6 +957,7 @@ async def test_options_battery_and_standard_pids(
         ]
 
 
+@pytest.mark.usefixtures("mock_setup_entry")
 async def test_options_custom_pids_add_edit_validate_discard_and_remove(
     hass: HomeAssistant,
     mock_config_entry: MockConfigEntry,
@@ -853,6 +1170,7 @@ async def _run_custom_pid_options_scenarios(
     assert any(p["name"] == "Pack Voltage" for p in saved_pids.values())
 
 
+@pytest.mark.usefixtures("mock_setup_entry")
 async def test_custom_pids_select_deduplicates_ids(
     hass: HomeAssistant,
     mock_probe_adapter: MagicMock,
@@ -901,6 +1219,7 @@ async def test_custom_pids_select_deduplicates_ids(
     assert len(result["options"][CONF_PROFILE]["custom_pids"]) == 1
 
 
+@pytest.mark.usefixtures("mock_setup_entry")
 async def test_config_flow_helper_and_defensive_branches(
     hass: HomeAssistant,
     mock_config_entry: MockConfigEntry,

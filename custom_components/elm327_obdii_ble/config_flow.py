@@ -44,6 +44,7 @@ from homeassistant.components.bluetooth import (
 from homeassistant.components.sensor import SensorDeviceClass, SensorStateClass
 from homeassistant.config_entries import (
     SOURCE_RECONFIGURE,
+    ConfigEntry,
     ConfigFlow,
     ConfigFlowResult,
     OptionsFlowWithReload,
@@ -52,7 +53,7 @@ from homeassistant.const import CONF_ADDRESS
 from homeassistant.core import callback
 from homeassistant.data_entry_flow import SectionConfig, section
 from homeassistant.exceptions import HomeAssistantError
-from homeassistant.helpers import selector
+from homeassistant.helpers import device_registry as dr, entity_registry as er, selector
 from homeassistant.helpers.aiohttp_client import async_get_clientsession
 from homeassistant.helpers.device_registry import format_mac
 from homeassistant.helpers.selector import SelectOptionDict
@@ -723,7 +724,7 @@ class Elm327ObdiiConfigFlow(ConfigFlow, domain=DOMAIN):
             choice = user_input["profile"]
 
             if choice == _KEEP_PROFILE and self._existing_profile is not None:
-                return self._async_finish_entry(self._existing_profile)
+                return await self._async_finish_entry(self._existing_profile)
 
             if choice == _NO_PROFILE:
                 self._profile_config = ProfileConfig()
@@ -1002,7 +1003,7 @@ class Elm327ObdiiConfigFlow(ConfigFlow, domain=DOMAIN):
                 standard_pids=list(self._selected_standard_pids),
                 custom_pids=[],
             )
-            return self._async_finish_entry(profile)
+            return await self._async_finish_entry(profile)
 
         # Deduplicate imported custom PIDs by id to guarantee unique options/entities.
         unique_pids: list[CustomPid] = []
@@ -1019,7 +1020,7 @@ class Elm327ObdiiConfigFlow(ConfigFlow, domain=DOMAIN):
                 standard_pids=list(self._selected_standard_pids),
                 custom_pids=selected_custom,
             )
-            return self._async_finish_entry(profile)
+            return await self._async_finish_entry(profile)
 
         sorted_pids = sorted(unique_pids, key=lambda p: p.name)
         options = [
@@ -1048,7 +1049,72 @@ class Elm327ObdiiConfigFlow(ConfigFlow, domain=DOMAIN):
             ),
         )
 
-    def _async_finish_entry(self, profile: ProfileConfig) -> ConfigFlowResult:
+    async def _async_migrate_reconfigure_registries(
+        self,
+        reconfigure_entry: ConfigEntry,
+        new_unique_id: str,
+    ) -> None:
+        """Migrate entity unique IDs and device Bluetooth connection on adapter swap."""
+        old_prefix = reconfigure_entry.unique_id or reconfigure_entry.entry_id
+        if old_prefix != new_unique_id:
+            ent_reg = er.async_get(self.hass)
+            old_uid_prefix = f"{old_prefix}-"
+            new_uid_prefix = f"{new_unique_id}-"
+
+            @callback
+            def _async_migrate_entity(
+                entity_entry: er.RegistryEntry,
+            ) -> dict[str, Any] | None:
+                if not entity_entry.unique_id.startswith(old_uid_prefix):
+                    return None
+                new_uid = (
+                    f"{new_uid_prefix}"
+                    f"{entity_entry.unique_id.removeprefix(old_uid_prefix)}"
+                )
+                if (
+                    ent_reg.async_get_entity_id(
+                        entity_entry.domain, entity_entry.platform, new_uid
+                    )
+                    is not None
+                ):
+                    _LOGGER.warning(
+                        "Skipping entity migration for %s: unique ID %s is already registered",
+                        entity_entry.entity_id,
+                        new_uid,
+                    )
+                    return None
+                return {"new_unique_id": new_uid}
+
+            await er.async_migrate_entries(
+                self.hass, reconfigure_entry.entry_id, _async_migrate_entity
+            )
+
+        old_mac = format_mac(reconfigure_entry.data[CONF_ADDRESS])
+        if old_mac != new_unique_id:
+            dev_reg = dr.async_get(self.hass)
+            old_device = dev_reg.async_get_device_by_connection(
+                (dr.CONNECTION_BLUETOOTH, old_mac), reconfigure_entry.entry_id
+            )
+            if old_device is not None:
+                if (
+                    dev_reg.async_get_device_by_connection(
+                        (dr.CONNECTION_BLUETOOTH, new_unique_id),
+                        reconfigure_entry.entry_id,
+                    )
+                    is not None
+                ):
+                    _LOGGER.warning(
+                        "Skipping device migration for %s: Bluetooth connection %s is already registered",
+                        old_device.id,
+                        new_unique_id,
+                    )
+                else:
+                    dev_reg.async_update_device(
+                        old_device.id,
+                        new_connections={(dr.CONNECTION_BLUETOOTH, new_unique_id)},
+                    )
+
+    async def _async_finish_entry(self, profile: ProfileConfig) -> ConfigFlowResult:
         """Create or reconfigure the config entry with device data and profile."""
         assert self._address is not None
         data = {
@@ -1059,9 +1125,13 @@ class Elm327ObdiiConfigFlow(ConfigFlow, domain=DOMAIN):
         }
         if self.source == SOURCE_RECONFIGURE:
             reconfigure_entry = self._get_reconfigure_entry()
+            new_unique_id = format_mac(self._address)
+            await self._async_migrate_reconfigure_registries(
+                reconfigure_entry, new_unique_id
+            )
             return self.async_update_reload_and_abort(
                 reconfigure_entry,
-                unique_id=format_mac(self._address),
+                unique_id=new_unique_id,
                 title=self._title,
                 data=data,
                 options={

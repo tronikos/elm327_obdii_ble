@@ -35,7 +35,7 @@ Built on the standalone [`elm327-obdii`](https://pypi.org/project/elm327-obdii/)
 
 ## Prerequisites
 
-- Home Assistant **2026.11.0** or newer
+- Home Assistant **2026.12.0** or newer
 - A working [Bluetooth](https://www.home-assistant.io/integrations/bluetooth) setup (local adapter or ESPHome Bluetooth Proxy) within range of your parked vehicle
 - A Bluetooth Low Energy (BLE) ELM327 OBD-II adapter plugged into your vehicle's OBD-II port
 
