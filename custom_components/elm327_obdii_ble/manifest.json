@@ -9,6 +9,34 @@
     {
       "connectable": true,
       "local_name": "ELM327*"
+    },
+    {
+      "connectable": true,
+      "local_name": "IOS-Vlink*"
+    },
+    {
+      "connectable": true,
+      "local_name": "vLinker MC-IOS*"
+    },
+    {
+      "connectable": true,
+      "local_name": "vLinker BM-IOS*"
+    },
+    {
+      "connectable": true,
+      "local_name": "vLinker FD-IOS*"
+    },
+    {
+      "connectable": true,
+      "local_name": "vLinker MC+*"
+    },
+    {
+      "connectable": true,
+      "local_name": "vLinker BM+*"
+    },
+    {
+      "connectable": true,
+      "local_name": "vLinker FD+*"
     }
   ],
   "categories": ["vehicles_transport.cars_evs"],

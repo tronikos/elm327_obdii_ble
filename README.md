@@ -41,13 +41,17 @@ Built on the standalone [`elm327-obdii`](https://pypi.org/project/elm327-obdii/)
 
 ### Supported adapters
 
-The integration auto-discovers connectable BLE adapters advertising local names starting with `OBD` or `ELM327`, and supports manually selecting any discovered connectable BLE device during setup.
+The integration auto-discovers connectable BLE adapters advertising the following local name patterns, and supports manually selecting any discovered connectable BLE device during setup:
+
+- Generic ELM327 / OBD-II BLE adapters (`OBD*`, `ELM327*`)
+- Vgate iCar Pro (BLE) and iCar Pro 2S (`IOS-Vlink*`)
+- Vgate vLinker MC+, BM+, and FD+ (`vLinker MC-IOS*`, `vLinker BM-IOS*`, `vLinker FD-IOS*`, plus pre-2020 units advertising `vLinker MC+*`, `vLinker BM+*`, `vLinker FD+*`)
 
 **Not supported:**
 
 - USB-only ELM327 adapters
 - Wi-Fi ELM327 adapters
-- Classic Bluetooth (SPP / RFCOMM) ELM327 adapters (this integration is BLE-only)
+- Classic Bluetooth (SPP / RFCOMM / MFi BR/EDR, e.g. `Android-Vlink`, `vLinker FS`, `vLinker MS`) adapters (this integration is BLE-only)
 
 ### Vehicle profiles
 
@@ -67,8 +71,8 @@ This integration depends on the [`elm327-obdii`](https://pypi.org/project/elm327
 ### Install via Home Assistant Marketplace (recommended)
 
 1. Click the **Open integration on My Home Assistant** button above, or in Home Assistant go to **Settings** → **Marketplace**.
-2. If the integration is not yet listed in the default catalog, open **Add from link** in the upper-right corner, enter `https://github.com/tronikos/elm327_obdii_ble`, and select **Add** (connecting your GitHub account in Marketplace is required for custom links).
-3. Open **ELM327 OBD-II BLE** and select **Install**.
+2. Search for **ELM327 OBD-II BLE** and open it.
+3. Select **Install**.
 4. Home Assistant loads the integration immediately and prompts you to configure it (no restart is required on initial installation).
 
 ### Manual installation

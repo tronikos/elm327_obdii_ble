@@ -63,7 +63,10 @@ from . import (
 )
 
 from pytest_homeassistant.common import MockConfigEntry
-from pytest_homeassistant.components.bluetooth import inject_bluetooth_service_info
+from pytest_homeassistant.components.bluetooth import (
+    inject_bluetooth_service_info,
+    inject_bluetooth_service_info_bleak,
+)
 
 pytestmark = pytest.mark.usefixtures("enable_bluetooth")
 
@@ -108,6 +111,102 @@ async def test_bluetooth_discovery_happy_path(
         "standard_pids": ["FUEL_LEVEL"],
         "custom_pids": [],
     }
+
+
+@pytest.mark.usefixtures("mock_setup_entry")
+@pytest.mark.parametrize(
+    ("local_name", "expected_title"),
+    [
+        ("IOS-Vlink", "IOS-Vlink (EEFF)"),
+        ("IOS-Vlink-1234", "IOS-Vlink-1234 (EEFF)"),
+        ("vLinker MC-IOS", "vLinker MC-IOS (EEFF)"),
+        ("vLinker MC-IOS1234", "vLinker MC-IOS1234 (EEFF)"),
+        ("vLinker BM-IOS", "vLinker BM-IOS (EEFF)"),
+        ("vLinker FD-IOS", "vLinker FD-IOS (EEFF)"),
+        ("vLinker MC+", "vLinker MC+ (EEFF)"),
+        ("vLinker MC+1234", "vLinker MC+1234 (EEFF)"),
+        ("vLinker BM+", "vLinker BM+ (EEFF)"),
+        ("vLinker FD+", "vLinker FD+ (EEFF)"),
+        ("vLinker FD+1234", "vLinker FD+1234 (EEFF)"),
+    ],
+)
+async def test_bluetooth_discovery_vgate_adapters(
+    hass: HomeAssistant,
+    mock_probe_adapter: MagicMock,
+    local_name: str,
+    expected_title: str,
+) -> None:
+    """Vgate iCar Pro and vLinker BLE local names auto-discover and complete setup."""
+    inject_bluetooth_service_info_bleak(
+        hass, make_service_info(TEST_ADDRESS, local_name)
+    )
+    await hass.async_block_till_done(wait_background_tasks=True)
+
+    flows = hass.config_entries.flow.async_progress_by_handler(DOMAIN)
+    assert len(flows) == 1
+    assert flows[0]["step_id"] == "bluetooth_confirm"
+    assert flows[0]["context"]["title_placeholders"] == {"name": expected_title}
+
+    result = await hass.config_entries.flow.async_configure(
+        flows[0]["flow_id"], user_input={}
+    )
+    assert result["type"] is FlowResultType.FORM
+    assert result["step_id"] == "vehicle"
+
+    result = await hass.config_entries.flow.async_configure(
+        result["flow_id"], user_input={"profile": "none"}
+    )
+    assert result["type"] is FlowResultType.FORM
+    assert result["step_id"] == "standard_pids"
+
+    result = await hass.config_entries.flow.async_configure(
+        result["flow_id"], user_input={"standard_pids": ["FUEL_LEVEL"]}
+    )
+    assert result["type"] is FlowResultType.CREATE_ENTRY
+    assert result["title"] == expected_title
+    assert result["data"][CONF_ADDRESS] == TEST_ADDRESS
+
+
+@pytest.mark.usefixtures("mock_setup_entry")
+@pytest.mark.parametrize(
+    ("local_name", "connectable", "service_uuids"),
+    [
+        ("Android-Vlink", True, []),
+        ("vLinker FS 1234", True, []),
+        ("vLinker MS 1234", True, []),
+        ("vLinker MC-Android", True, []),
+        ("IOS-Vlink", False, []),
+        ("HM-A400", True, ["000018f0-0000-1000-8000-00805f9b34fb"]),
+        ("B1-1234", True, ["e7810a71-73ae-499d-8c15-faa9aef0c3f2"]),
+        (
+            "POS-Printer",
+            True,
+            [
+                "000018f0-0000-1000-8000-00805f9b34fb",
+                "e7810a71-73ae-499d-8c15-faa9aef0c3f2",
+            ],
+        ),
+    ],
+)
+async def test_bluetooth_discovery_ignores_non_matching_devices(
+    hass: HomeAssistant,
+    local_name: str,
+    connectable: bool,
+    service_uuids: list[str],
+) -> None:
+    """Classic BT names, non-connectable adverts, and BLE printers do not auto-discover."""
+    inject_bluetooth_service_info_bleak(
+        hass,
+        make_service_info(
+            TEST_ADDRESS,
+            local_name,
+            connectable=connectable,
+            service_uuids=service_uuids,
+        ),
+    )
+    await hass.async_block_till_done(wait_background_tasks=True)
+
+    assert hass.config_entries.flow.async_progress_by_handler(DOMAIN) == []
 
 
 @pytest.mark.usefixtures("mock_setup_entry")

@@ -1,5 +1,6 @@
 """Test helpers and shared constants for ELM327 OBD-II BLE."""
 
+from time import monotonic
 from typing import Any
 
 from elm327_obdii import CustomPid, ProfileConfig
@@ -25,10 +26,13 @@ def make_service_info(
     name: str = "OBDII",
     *,
     connectable: bool = True,
+    service_uuids: list[str] | None = None,
 ) -> BluetoothServiceInfoBleak:
-    """Build a connectable BluetoothServiceInfoBleak for tests."""
+    """Build a BluetoothServiceInfoBleak for tests."""
     device = generate_ble_device(address, name)
-    advertisement = generate_advertisement_data(local_name=name)
+    advertisement = generate_advertisement_data(
+        local_name=name, service_uuids=service_uuids or []
+    )
     return BluetoothServiceInfoBleak(
         name=name,
         address=address,
@@ -40,7 +44,7 @@ def make_service_info(
         device=device,
         advertisement=advertisement,
         connectable=connectable,
-        time=0,
+        time=monotonic(),
         tx_power=advertisement.tx_power,
     )
 
